@@ -1,14 +1,31 @@
 import os
-import sys
-import yaml
-import requests
-import json
 import re
+import shutil
 import subprocess
+import sys
+import tempfile
+import time
 from pathlib import Path
-from typing import Dict, List, Optional, Any
-from urllib.parse import urljoin
-import hashlib
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
+
+import requests
+import yaml
+
+from winget_lib import (
+    build_komac_update_command,
+    compare_versions,
+    expand_config_installers,
+    find_duplicate_reason,
+    parse_installer_manifest,
+    previous_coverage_gaps,
+    select_latest_version,
+    substitute_version,
+    title_matches_package,
+    unique_urls,
+    url_resolves,
+    winget_package_dir,
+)
 
 
 class VersionChecker:
@@ -16,11 +33,35 @@ class VersionChecker:
         self.config = self._load_config(config_path)
         self.github_token = os.environ.get("GITHUB_TOKEN", "")
         self.winget_pkgs_token = os.environ.get("WINGET_PKGS_TOKEN", "")
+        # No Authorization header on the session: installer URLs are not all on GitHub,
+        # and redirects must not carry the token. _get adds it for GitHub API hosts.
+        self.session = requests.Session()
+        self.session.headers.update({"User-Agent": "wingetAutoUpdate"})
+        # Version directory names discovered while resolving the current manifest.
+        self._version_dirs_by_id: Dict[str, List[str]] = {}
+        self._latest_dir_by_id: Dict[str, str] = {}
+        self.submission_failures: List[str] = []
 
     def _load_config(self, config_path: str) -> Dict:
         """加载配置文件"""
         with open(config_path, "r", encoding="utf-8") as f:
             return yaml.safe_load(f)
+
+    def _get(self, url: str, **kwargs: Any) -> requests.Response:
+        timeout = kwargs.pop("timeout", 30)
+        headers = dict(kwargs.pop("headers", {}) or {})
+        host = urlparse(url).netloc.lower()
+        if host == "api.github.com":
+            headers.setdefault("Accept", "application/vnd.github+json")
+        if self.github_token and host in ("api.github.com", "raw.githubusercontent.com"):
+            headers["Authorization"] = f"token {self.github_token}"
+        response = None
+        for attempt in range(3):
+            response = self.session.get(url, timeout=timeout, headers=headers, **kwargs)
+            if response.status_code not in (429, 500, 502, 503, 504):
+                return response
+            time.sleep(1 + attempt)
+        return response
 
     def _get_latest_version(self, package: Dict) -> Optional[str]:
         """获取上游最新版本"""
@@ -42,19 +83,12 @@ class VersionChecker:
         owner = source["owner"]
         repo = source["repo"]
 
-        headers = {}
-        if self.github_token:
-            headers["Authorization"] = f"token {self.github_token}"
-
         try:
-            # 获取最新 release
             url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
-            response = requests.get(url, headers=headers, timeout=30)
+            response = self._get(url, timeout=30)
             response.raise_for_status()
             data = response.json()
             tag_name = data.get("tag_name", "")
-
-            # 解析版本
             return self._parse_version(tag_name, parser)
         except Exception as e:
             print(f"Error fetching GitHub version for {owner}/{repo}: {e}")
@@ -67,13 +101,12 @@ class VersionChecker:
 
         try:
             if method == "GET":
-                response = requests.get(url, timeout=30)
+                response = self._get(url, timeout=30)
             else:
-                response = requests.request(method, url, timeout=30)
+                response = self.session.request(method, url, timeout=30)
             response.raise_for_status()
             data = response.json()
 
-            # 使用 JSONPath 解析版本
             path = parser["path"]
             version = self._get_jsonpath_value(data, path)
             return version
@@ -86,11 +119,10 @@ class VersionChecker:
         url = source["url"]
 
         try:
-            response = requests.get(url, timeout=30)
+            response = self._get(url, timeout=30)
             response.raise_for_status()
             content = response.text
 
-            # 使用正则解析版本
             pattern = parser["pattern"]
             match = re.search(pattern, content)
             if match:
@@ -108,7 +140,6 @@ class VersionChecker:
             pattern = parser["pattern"]
             tag_filter = parser.get("tag-filter")
 
-            # 应用标签过滤
             if tag_filter and not re.match(tag_filter, raw_version):
                 print(f"Tag {raw_version} does not match filter {tag_filter}")
                 return None
@@ -124,7 +155,6 @@ class VersionChecker:
 
     def _get_jsonpath_value(self, data: Any, path: str) -> Any:
         """简单的 JSONPath 实现"""
-        # 移除前导 $
         path = path.lstrip("$")
         parts = path.split(".")
 
@@ -144,27 +174,13 @@ class VersionChecker:
         winget_id = package["winget-id"]
 
         try:
-            # 将 winget-id 转换为文件路径格式
-            # 例如: aome510.spotify-player -> a/aome510/spotify-player
-            parts = winget_id.split(".")
-            if len(parts) < 2:
+            package_dir = winget_package_dir(winget_id)
+            if not package_dir:
                 print(f"Invalid winget-id format: {winget_id}")
                 return None
 
-            publisher = parts[0]
-            package_name = ".".join(parts[1:])
-            first_letter = publisher[0].lower()
-
-            # 构建包目录路径
-            package_dir = f"manifests/{first_letter}/{publisher}/{package_name}"
-
-            # 使用 GitHub API 获取该目录下的所有版本目录
-            headers = {}
-            if self.github_token:
-                headers["Authorization"] = f"token {self.github_token}"
-
             url = f"https://api.github.com/repos/microsoft/winget-pkgs/contents/{package_dir}"
-            response = requests.get(url, headers=headers, timeout=30)
+            response = self._get(url, timeout=30)
 
             if response.status_code == 404:
                 print(f"Package {winget_id} not found in winget-pkgs")
@@ -172,172 +188,347 @@ class VersionChecker:
 
             response.raise_for_status()
             data = response.json()
+            if not isinstance(data, list):
+                print(f"Unexpected contents response for {winget_id}")
+                return None
 
-            # 过滤出目录（版本目录）
-            version_dirs = [dir["name"] for dir in data if dir["type"] == "dir"]
+            version_dirs = [item["name"] for item in data if item.get("type") == "dir"]
+            self._version_dirs_by_id[winget_id] = version_dirs
 
             if not version_dirs:
                 print(f"No version directories found for {winget_id}")
                 return None
 
-            # 找到最新的版本目录（按版本号排序）
-            version_dirs.sort(reverse=True)
-            latest_version_dir = version_dirs[0]
+            # Numeric order: lexicographic sort treats 1.9.0 as newer than 1.10.0.
+            latest_version_dir = select_latest_version(version_dirs)
+            if not latest_version_dir:
+                print(f"No numeric version directories found for {winget_id}")
+                return None
+            self._latest_dir_by_id[winget_id] = latest_version_dir
 
-            # 读取该版本目录的主 manifest 文件
-            # 主 manifest 文件名是 {winget-id}.yaml
             manifest_file = f"{winget_id}.yaml"
-            manifest_url = f"https://raw.githubusercontent.com/microsoft/winget-pkgs/master/{package_dir}/{latest_version_dir}/{manifest_file}"
-
-            manifest_response = requests.get(manifest_url, headers=headers, timeout=30)
+            manifest_url = (
+                "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/"
+                f"{package_dir}/{latest_version_dir}/{manifest_file}"
+            )
+            manifest_response = self._get(manifest_url, timeout=30)
 
             if manifest_response.status_code == 404:
-                # 如果主 manifest 不存在，尝试其他文件
-                print(f"Main manifest not found, trying alternatives...")
-                return None
+                print("Main manifest not found, trying alternatives...")
+                return latest_version_dir
 
             manifest_response.raise_for_status()
             content = manifest_response.text
 
-            # 解析 YAML 获取版本号
-            match = re.search(r"PackageVersion:\s*([\d.]+)", content)
+            match = re.search(r"(?m)^PackageVersion:\s*['\"]?([^'\"#\s]+)", content)
             if match:
                 return match.group(1)
-
-            return None
+            return latest_version_dir
         except Exception as e:
             print(f"Error getting current winget version for {winget_id}: {e}")
             return None
 
     def _compare_versions(self, v1: str, v2: str) -> int:
         """比较两个版本号，返回 1 (v1 > v2), -1 (v1 < v2), 0 (v1 == v2)"""
-        # 移除可能的 v 前缀
-        v1 = v1.lstrip("v")
-        v2 = v2.lstrip("v")
+        return compare_versions(v1, v2)
 
-        # 分割版本号
-        v1_parts = [int(x) for x in re.findall(r"\d+", v1)]
-        v2_parts = [int(x) for x in re.findall(r"\d+", v2)]
-
-        # 补齐长度
-        max_len = max(len(v1_parts), len(v2_parts))
-        v1_parts.extend([0] * (max_len - len(v1_parts)))
-        v2_parts.extend([0] * (max_len - len(v2_parts)))
-
-        # 比较
-        for a, b in zip(v1_parts, v2_parts):
-            if a > b:
-                return 1
-            elif a < b:
-                return -1
-
-        return 0
-
-    def _generate_komac_command(self, package: Dict, new_version: str) -> List[str]:
-        """生成 komac update 命令"""
+    def _version_already_published(self, package: Dict, version: str) -> bool:
+        """Skip when this version already has a directory in winget-pkgs."""
         winget_id = package["winget-id"]
-        installers = package.get("installers", [])
+        for directory in self._version_dirs_by_id.get(winget_id, []):
+            if compare_versions(directory, version) == 0:
+                print(f"  Version directory already exists in winget-pkgs: {directory}")
+                return True
+        return False
 
-        cmd = [
-            "komac",
-            "update",
-            winget_id,
-            "--version",
-            new_version,
-        ]
-
-        # 添加每个安装包的 URL
-        for installer in installers:
-            url = installer.get("url")
-            url_template = installer.get("url-template")
-
-            # 替换 {version} 占位符
-            installer_url = url if url else url_template
-            if installer_url and "{version}" in installer_url:
-                installer_url = installer_url.replace("{version}", new_version)
-
-            cmd.extend(["--urls", installer_url])
-
-        cmd.append("--submit")
-
-        return cmd
+    def _search_pull_requests(self, query: str) -> Optional[List[Dict[str, Any]]]:
+        try:
+            response = self._get(
+                "https://api.github.com/search/issues",
+                params={"q": query, "per_page": 10},
+                timeout=30,
+            )
+            response.raise_for_status()
+            return response.json().get("items", [])
+        except Exception as e:
+            print(f"  Warning: failed to search pull requests ({query}): {e}")
+            return None
 
     def _has_existing_pr(self, winget_id: str, version: str) -> bool:
-        """检查是否已存在针对该包和版本的 open PR"""
-        headers = {"Accept": "application/vnd.github+json"}
-        if self.github_token:
-            headers["Authorization"] = f"token {self.github_token}"
+        """Skip when an open or merged PR already targets this package version.
 
-        # komac 提交的 PR 标题格式通常为:
-        #   New version: <winget-id> version <version>
-        # 同时也搜索包含包名和版本号的其他格式 PR
-        query = (
-            f"repo:microsoft/winget-pkgs is:pr is:open "
-            f'"{winget_id}" "{version}"'
+        A closed, unmerged PR does not count: that version can be submitted again.
+        Search failures do not block the run.
+        """
+        open_query = (
+            f'repo:microsoft/winget-pkgs is:pr is:open "{winget_id}" "{version}"'
         )
-
-        try:
-            url = "https://api.github.com/search/issues"
-            params = {"q": query, "per_page": 5}
-            response = requests.get(url, headers=headers, params=params, timeout=30)
-            response.raise_for_status()
-            data = response.json()
-
-            total_count = data.get("total_count", 0)
-            if total_count > 0:
-                for pr in data.get("items", []):
-                    pr_number = pr.get("number")
-                    pr_title = pr.get("title", "")
-                    print(
-                        f"  Found existing open PR #{pr_number}: {pr_title}"
-                    )
-                return True
-
-            return False
-        except Exception as e:
-            print(f"  Warning: failed to check existing PRs for {winget_id}: {e}")
-            # 查检失败时不阻断流程，允许继续尝试提交
-            return False
-
-    def _check_installer_urls(self, package: Dict, version: str) -> bool:
-        """检查安装包 URL 是否有效"""
-        skip_checks = package.get("skip-checks", [])
-        if "url-check" in skip_checks:
+        open_items = self._search_pull_requests(open_query)
+        if open_items:
+            for pr in open_items:
+                print(f"  Found existing open PR #{pr.get('number')}: {pr.get('title', '')}")
             return True
 
-        installers = package.get("installers", [])
-        for installer in installers:
-            url = installer.get("url")
-            url_template = installer.get("url-template")
+        merged_query = (
+            f'repo:microsoft/winget-pkgs is:pr is:merged "{winget_id}" "{version}"'
+        )
+        merged_items = self._search_pull_requests(merged_query)
+        if not merged_items:
+            return False
+        for pr in merged_items:
+            title = pr.get("title", "")
+            if title_matches_package(title, winget_id, version):
+                print(f"  Found existing merged PR #{pr.get('number')}: {title}")
+                return True
+        return False
 
-            # 替换 {version} 占位符
-            final_url = url if url else url_template
-            if final_url and "{version}" in final_url:
-                final_url = final_url.replace("{version}", version)
-
+    def _fetch_previous_installers(self, package: Dict, current_version: str) -> Optional[Dict[str, Any]]:
+        """Load the latest merged installer manifest. None when it cannot be read."""
+        winget_id = package["winget-id"]
+        package_dir = winget_package_dir(winget_id)
+        version_dir = self._latest_dir_by_id.get(winget_id) or current_version
+        if not package_dir or not version_dir:
+            return None
+        base = (
+            "https://raw.githubusercontent.com/microsoft/winget-pkgs/master/"
+            f"{package_dir}/{version_dir}"
+        )
+        for name in (f"{winget_id}.installer.yaml", f"{winget_id}.yaml"):
             try:
-                response = requests.head(final_url, allow_redirects=True, timeout=10)
-                if response.status_code >= 400:
-                    print(
-                        f"Installer URL check failed: {final_url} (Status: {response.status_code})"
-                    )
-                    return False
+                response = self._get(f"{base}/{name}", timeout=30)
             except Exception as e:
-                print(f"Error checking installer URL {final_url}: {e}")
-                return False
+                print(f"  Warning: failed to read {name} for {winget_id}: {e}")
+                return None
+            if response.status_code == 404:
+                continue
+            if response.status_code >= 400:
+                print(f"  Warning: {name} for {winget_id} returned {response.status_code}")
+                return None
+            parsed = parse_installer_manifest(response.text)
+            if parsed["installers"]:
+                if not parsed["version"]:
+                    parsed["version"] = current_version
+                return parsed
+        print(f"  No installer entries found in the current manifest for {winget_id}")
+        return None
 
+    def _derive_from_previous(
+        self,
+        previous: List[Dict[str, Any]],
+        old_version: str,
+        new_version: str,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Substitute ``new_version`` into every previous installer URL."""
+        if not previous:
+            return None
+        derived: List[Dict[str, Any]] = []
+        for installer in previous:
+            architecture = installer.get("architecture") or "?"
+            new_url = substitute_version(installer.get("url") or "", old_version, new_version)
+            if not new_url:
+                print(
+                    f"  Cannot template {architecture} URL from manifest version {old_version}: "
+                    f"{installer.get('url')}"
+                )
+                return None
+            if not url_resolves(new_url, session=self.session):
+                print(f"  Manifest-derived URL did not resolve ({architecture}): {new_url}")
+                return None
+            derived.append({**installer, "url": new_url})
+        return derived
+
+    def _config_urls_ok(self, package: Dict, installers: List[Dict[str, Any]]) -> bool:
+        skip_checks = package.get("skip-checks") or []
+        if "url-check" in skip_checks:
+            return True
+        for installer in installers:
+            final_url = installer.get("url")
+            if not url_resolves(final_url, session=self.session):
+                print(f"Installer URL check failed: {final_url}")
+                return False
         return True
 
-    def run_checks(self):
-        """运行版本检测"""
+    def _resolve_update_installers(
+        self, package: Dict, current_version: str, new_version: str
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Installers to hand to Komac, or None when the package must be skipped.
+
+        Prefer URLs built from the previous manifest so every architecture keeps
+        its own file. Fall back to config installers when that is not possible,
+        and refuse the update when those URLs would not cover the previous rows.
+        """
+        pkg_id = package["id"]
+        manifest = self._fetch_previous_installers(package, current_version)
+        previous = manifest["installers"] if manifest else []
+        old_version = (manifest or {}).get("version") or current_version
+
+        if manifest is None:
+            print("  Previous installer manifest unavailable; using config installers")
+        else:
+            derived = self._derive_from_previous(previous, old_version, new_version)
+            if derived is not None:
+                print(f"  Installer URLs derived from winget manifest {old_version}")
+                for item in derived:
+                    print(f"    {item.get('architecture')}: {item.get('url')}")
+                reason = find_duplicate_reason(derived)
+                if reason:
+                    print(f"Skipping update for {pkg_id}: {reason}")
+                    return None
+                return derived
+            print(
+                "  Could not derive every installer URL from the previous manifest; "
+                "falling back to config"
+            )
+
+        config_installers = expand_config_installers(package.get("installers") or [], new_version)
+        if not config_installers:
+            print(f"Skipping update for {pkg_id}: no installer URLs configured")
+            return None
+        if not self._config_urls_ok(package, config_installers):
+            print(f"Skipping update for {pkg_id}: installer URL check failed")
+            return None
+        if previous:
+            gaps = previous_coverage_gaps(previous, config_installers)
+            if gaps:
+                print(
+                    f"Skipping update for {pkg_id}: config installers do not cover "
+                    f"previous manifest architecture(s) {', '.join(gaps)}; "
+                    "submitting would duplicate installer entries"
+                )
+                return None
+        reason = find_duplicate_reason(config_installers)
+        if reason:
+            print(f"Skipping update for {pkg_id}: {reason}")
+            return None
+        print("  Using installer URLs from config")
+        for item in config_installers:
+            print(f"    {item.get('architecture')}: {item.get('url')}")
+        return config_installers
+
+    def _duplicate_reason_in_output(self, output_dir: str, stdout: str) -> Optional[str]:
+        texts: List[str] = []
+        for path in Path(output_dir).rglob("*.yaml"):
+            texts.append(path.read_text(encoding="utf-8", errors="replace"))
+        installer_texts = [
+            text for text in texts if "InstallerUrl:" in text or "Installers:" in text
+        ]
+        if not installer_texts and stdout and "InstallerUrl:" in stdout:
+            installer_texts = [stdout]
+        if not installer_texts:
+            return "komac dry-run did not produce an installer manifest to check"
+        for text in installer_texts:
+            parsed = parse_installer_manifest(text)
+            if not parsed["installers"]:
+                return "komac dry-run installer manifest could not be parsed"
+            reason = find_duplicate_reason(parsed["installers"])
+            if reason:
+                return reason
+        return None
+
+    def _dry_run_duplicate_reason(self, winget_id: str, version: str, urls: List[str]) -> Optional[str]:
+        """Run ``komac update --dry-run`` and look for duplicate installer rows.
+
+        Komac 2.14 supports ``--dry-run`` (do not submit) and ``--output``
+        (write the manifests). Returns None when the check passes or Komac is
+        not installed. Returns a reason when the package must be skipped.
+        """
+        if shutil.which("komac") is None:
+            print("  komac is not installed; skipping manifest duplicate precheck")
+            return None
+        with tempfile.TemporaryDirectory(prefix="komac-dry-run-") as output_dir:
+            command = build_komac_update_command(
+                winget_id, version, urls, dry_run=True, output=output_dir
+            )
+            print(f"  Dry-run: {' '.join(command)}")
+            try:
+                result = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                    env=self._komac_env(),
+                )
+            except subprocess.TimeoutExpired:
+                return "komac dry-run timed out"
+            except Exception as e:
+                return f"komac dry-run failed: {e}"
+            if result.returncode != 0:
+                print(f"  komac dry-run failed with return code {result.returncode}")
+                print(f"  STDOUT: {result.stdout}")
+                print(f"  STDERR: {result.stderr}")
+                return f"komac dry-run exited {result.returncode}"
+            return self._duplicate_reason_in_output(output_dir, result.stdout or "")
+
+    def _komac_env(self) -> Dict[str, str]:
+        env = os.environ.copy()
+        if self.winget_pkgs_token:
+            env["GITHUB_TOKEN"] = self.winget_pkgs_token
+        return env
+
+    def _execute_komac_update(self, package_id: str, command: List[str]) -> bool:
+        """Run komac update --submit. False when the submission did not succeed."""
+        print(f"Executing: {' '.join(command)}")
+        try:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=600,
+                env=self._komac_env(),
+            )
+        except subprocess.TimeoutExpired:
+            print(f"komac update command timed out for {package_id}")
+            return False
+        except Exception as e:
+            print(f"Error executing komac update for {package_id}: {e}")
+            return False
+
+        combined = f"{result.stdout or ''}\n{result.stderr or ''}"
+        if result.returncode != 0:
+            print(f"komac update failed for {package_id} with return code {result.returncode}")
+            print(f"STDOUT: {result.stdout}")
+            print(f"STDERR: {result.stderr}")
+            return False
+        if "created a" not in combined:
+            print(
+                f"komac update for {package_id} exited 0 but did not report a created pull request"
+            )
+            print(f"STDOUT: {result.stdout}")
+            print(f"STDERR: {result.stderr}")
+            return False
+        print("Successfully executed komac update")
+        print(result.stdout)
+        return True
+
+    def _submit_update(self, package: Dict, version: str, installers: List[Dict[str, Any]]) -> bool:
+        """Validate, dry-run, and submit. False only when a submission was attempted and failed."""
+        pkg_id = package["id"]
+        winget_id = package["winget-id"]
+        reason = find_duplicate_reason(installers)
+        if reason:
+            print(f"Skipping update for {pkg_id}: {reason}")
+            return True
+        urls = unique_urls(installers)
+        if len(urls) != len([item for item in installers if item.get("url")]):
+            print(f"  Passing {len(urls)} distinct URL(s) for {len(installers)} installer row(s)")
+        dry_reason = self._dry_run_duplicate_reason(winget_id, version, urls)
+        if dry_reason:
+            print(f"Skipping update for {pkg_id}: {dry_reason}")
+            return True
+        command = build_komac_update_command(winget_id, version, urls, submit=True)
+        if self._execute_komac_update(pkg_id, command):
+            return True
+        self.submission_failures.append(pkg_id)
+        return False
+
+    def run_checks(self) -> int:
+        """Run version detection. Returns the number of failed submissions."""
         packages = self.config.get("packages", [])
-        has_updates = False
 
         for package in packages:
             pkg_id = package["id"]
             print(f"\nChecking package: {pkg_id}")
 
-            # 获取最新版本
             latest_version = self._get_latest_version(package)
             if not latest_version:
                 print(f"Failed to get latest version for {pkg_id}")
@@ -345,7 +536,6 @@ class VersionChecker:
 
             print(f"Latest version: {latest_version}")
 
-            # 获取当前版本
             current_version = self._get_current_winget_version(package)
             if not current_version:
                 print(f"Failed to get current winget version for {pkg_id}")
@@ -353,68 +543,26 @@ class VersionChecker:
 
             print(f"Current version: {current_version}")
 
-            # 比较版本
             comparison = self._compare_versions(latest_version, current_version)
-
-            if not current_version:
-                # 包不存在于 winget-pkgs，需要创建新包
-                print(f"Package {package['winget-id']} not found in winget-pkgs")
-                print(
-                    f"To create a new package, use: komac new --id {package['winget-id']} --version {latest_version}"
-                )
+            if comparison <= 0:
+                print(f"No update needed for {pkg_id}")
                 continue
 
-            if comparison > 0:
-                print(f"Update available: {current_version} -> {latest_version}")
+            print(f"Update available: {current_version} -> {latest_version}")
+            winget_id = package["winget-id"]
+            if self._version_already_published(package, latest_version):
+                print(f"Skipping update for {pkg_id}: version {latest_version} is already published")
+                continue
+            if self._has_existing_pr(winget_id, latest_version):
+                print(f"Skipping update for {pkg_id}: PR already exists for {latest_version}")
+                continue
 
-                # 检查是否已存在 open PR
-                winget_id = package["winget-id"]
-                if self._has_existing_pr(winget_id, latest_version):
-                    print(f"Skipping update for {pkg_id}: PR already exists")
-                    continue
+            installers = self._resolve_update_installers(package, current_version, latest_version)
+            if installers is None:
+                continue
+            self._submit_update(package, latest_version, installers)
 
-                # 检查安装包 URL
-                if not self._check_installer_urls(package, latest_version):
-                    print(f"Skipping update for {pkg_id}: installer URL check failed")
-                    continue
-
-                # 生成 komac 命令
-                komac_cmd = self._generate_komac_command(package, latest_version)
-
-                # 执行 komac update (komac 会自动创建 PR)
-                self._execute_komac_update(komac_cmd)
-
-                has_updates = True
-            else:
-                print(f"No update needed for {pkg_id}")
-
-        return has_updates
-
-    def _execute_komac_update(self, komac_cmd: List[str]):
-        """执行 komac update 命令"""
-        print(f"Executing: {' '.join(komac_cmd)}")
-
-        # 设置 komac 需要的环境变量
-        env = os.environ.copy()
-        if self.winget_pkgs_token:
-            env["GITHUB_TOKEN"] = self.winget_pkgs_token
-
-        try:
-            result = subprocess.run(
-                komac_cmd, capture_output=True, text=True, timeout=300, env=env
-            )
-
-            if result.returncode == 0:
-                print(f"Successfully executed komac update")
-                print(result.stdout)
-            else:
-                print(f"komac update failed with return code {result.returncode}")
-                print(f"STDOUT: {result.stdout}")
-                print(f"STDERR: {result.stderr}")
-        except subprocess.TimeoutExpired:
-            print(f"komac update command timed out")
-        except Exception as e:
-            print(f"Error executing komac update: {e}")
+        return len(self.submission_failures)
 
 
 def main():
@@ -431,14 +579,13 @@ def main():
     args = parser.parse_args()
 
     checker = VersionChecker(args.config)
-    has_updates = checker.run_checks()
+    failures = checker.run_checks()
 
-    if has_updates:
-        print("\nUpdates found and processed")
-        sys.exit(0)
-    else:
-        print("\nNo updates found")
-        sys.exit(0)
+    if failures:
+        print(f"\n{failures} submission(s) failed: {', '.join(checker.submission_failures)}")
+        sys.exit(1)
+    print("\nFinished checking packages")
+    sys.exit(0)
 
 
 if __name__ == "__main__":

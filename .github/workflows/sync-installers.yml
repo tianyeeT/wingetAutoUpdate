@@ -1,0 +1,59 @@
+name: Sync installer config
+
+on:
+  schedule:
+    # Weekly, Monday 06:00 UTC. Separate from the update workflow.
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+# Opens a pull request on this repository. Never pushes to the default branch.
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Sync installer architectures
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python scripts/sync_installers.py --config config/packages.yaml --write --summary-file sync-report.md
+
+      - name: Publish job summary
+        if: always()
+        run: |
+          if [ -f sync-report.md ]; then
+            cat sync-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Open pull request
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet -- config/packages.yaml; then
+            echo "No packages.yaml changes; not opening a pull request."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          BRANCH="sync/winget-installers-${GITHUB_RUN_ID}"
+          git checkout -b "$BRANCH"
+          git add config/packages.yaml
+          git commit -m "Sync installer architectures from winget-pkgs"
+          git push origin "$BRANCH"
+          gh pr create \
+            --title "Sync installer architectures from winget-pkgs" \
+            --body-file sync-report.md
