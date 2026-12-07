@@ -4,6 +4,124 @@
 
 这些 workflow 都不会直接推送到默认分支。更新 winget 清单由 Komac 向 `microsoft/winget-pkgs` 开 PR；同步配置、以及通过 issue 添加软件包，都由本仓库的 workflow 向本仓库开 PR。
 
+## 流程
+
+下面几张图只概括三条 workflow 怎么读配置、何时开 Pull Request，后面的章节仍是逐步说明。这些流程都不会直接推送默认分支。
+
+### 总览
+
+```mermaid
+flowchart TD
+  yaml["config/packages.yaml<br/>共享配置"]
+
+  subgraph checkFlow ["更新检查"]
+    direction TB
+    checkStart["约每天 12 次，或手动<br/>读取 yaml"] --> checkNew{"有新版本？"}
+    checkNew -->|否| checkSkip["跳过"]
+    checkNew -->|是| checkPr["Komac 开 PR 到<br/>microsoft/winget-pkgs<br/>不推本仓库默认分支"]
+  end
+
+  subgraph syncFlow ["同步架构"]
+    direction TB
+    syncStart["周一 06:00 UTC<br/>或手动"] --> syncCmp["对照最新已合并的<br/>installer manifest"]
+    syncCmp --> syncNeed{"yaml 要补架构<br/>或改正标签？"}
+    syncNeed -->|否| syncNone["不开 PR"]
+    syncNeed -->|是| syncPr["向本仓库开 PR<br/>不推默认分支"]
+    syncPr --> syncMerge["所有者合并后<br/>yaml 才更新"]
+  end
+
+  subgraph addFlow ["开 issue 添加包"]
+    direction TB
+    issueStart["带 add-package<br/>标签的 issue"] --> issueWho{"所有者，或有<br/>write、maintain<br/>或 admin？"}
+    issueWho -->|否| issueDeny["跳过陌生人的 issue<br/>配置不改"]
+    issueWho -->|是| issuePr["向本仓库开 PR<br/>不推默认分支"]
+    issuePr --> issueMerge["合并后 yaml 才更新"]
+  end
+
+  yaml --> checkStart
+  yaml --> syncStart
+  yaml --> issueStart
+```
+
+### 更新检查（单个包）
+
+```mermaid
+flowchart TD
+  readPkg["从 yaml 读取一个包"] --> upstream["取上游最新版本"]
+  upstream --> wingetVer["取 winget 最新版本<br/>按数字排序<br/>1.10 比 1.9 新"]
+  wingetVer --> isNewer{"上游更新？"}
+  isNewer -->|否| skipOld["跳过"]
+  isNewer -->|是| already{"版本目录已在<br/>winget-pkgs？<br/>或同包同版本已有<br/>open、merged、closed 的 PR？"}
+  already -->|是| skipPr["跳过并记下 PR<br/>Komac 因已有 PR<br/>退出 0 也算跳过<br/>不算提交失败"]
+
+  subgraph resolveUrl ["按顺序解析 URL"]
+    direction TB
+    urlEntry["先看上一版清单<br/>把版本换进去<br/>HEAD，失败则 GET"] --> prevOk{"完整且有效？"}
+    prevOk -->|否| fromYaml["再看 yaml 模板<br/>再检查链接"]
+    fromYaml --> yamlOk{"仍然完整？"}
+    yamlOk -->|否| fromRel["最后看该版本的<br/>GitHub release"]
+    fromRel --> relOk{"读得到 release？"}
+    relOk -->|否| skipRel["整包跳过<br/>不删架构"]
+    relOk -->|是| matchWin["只留 Windows 安装包<br/>exe、msi、msix<br/>appx、zip、7z<br/>或文件名含 win、windows"]
+    matchWin --> matchDrop["去掉 linux、macos、dmg<br/>以及 AppImage<br/>校验和和签名"]
+    matchDrop --> matchRule["架构从文件名判断<br/>优先上一版安装类型<br/>连字符与下划线<br/>视为同一文件"]
+    matchRule --> archRule["确认消失的旧架构<br/>才从这次提交去掉<br/>仅模板返回 404<br/>改名文件还在则保留"]
+    archRule --> archAdd["明确的新架构也加上<br/>例如 arm64<br/>yaml 里没有也可以"]
+    archAdd --> usable{"安装包能确定<br/>且链接有效？"}
+    usable -->|否| skipAmb["跳过，不提交<br/>不按未确认的结果<br/>删除架构"]
+  end
+
+  already -->|否| urlEntry
+  prevOk -->|用这组| archChange{"要增加或删除架构？"}
+  yamlOk -->|用这组| archChange
+  usable -->|用这组| archChange
+  archChange -->|是| rewritePath["komac update --dry-run<br/>生成清单<br/>再改写 installer"]
+  rewritePath --> unsafe{"有重复？<br/>dry-run 未通过？<br/>或无法安全<br/>去掉继承行？"}
+  unsafe -->|是| skipSubmit["跳过，不提交"]
+  unsafe -->|否| submitClean["komac submit<br/>整理后的文件"]
+  archChange -->|否| sameShape["结构不变<br/>komac update --dry-run"]
+  sameShape --> dryOk{"有重复，<br/>或 dry-run 未通过？"}
+  dryOk -->|是| skipSubmit
+  dryOk -->|否| submitUpdate["komac update --submit"]
+  submitClean --> outcome{"提交结果"}
+  submitUpdate --> outcome
+  outcome -->|"已有 PR"| skipKomac["退出 0，记下链接<br/>不算提交失败"]
+  outcome -->|成功| doneOk["本包完成"]
+  outcome -->|失败| jobFail["记入失败<br/>全部包跑完后<br/>job 非 0 退出"]
+```
+
+### 同步架构（简图）
+
+```mermaid
+flowchart TD
+  syncTick["周一 06:00 UTC<br/>或手动"] --> readManifest["读取每个包<br/>winget-pkgs 默认分支<br/>最新 installer manifest"]
+  readManifest --> addArch["缺少的架构<br/>能做成模板<br/>代回后链接可访问<br/>则追加"]
+  readManifest --> fixLabel["标错的架构<br/>改正标签<br/>例如标成 x64<br/>文件名却是 win-x86"]
+  readManifest --> skipBad["版本号不在 URL 里<br/>代回对不上<br/>或链接打不开<br/>跳过，并写入说明"]
+  readManifest --> keepUrl["架构已经标对<br/>只是 URL 不同<br/>不改文件<br/>说明里记一笔"]
+  addArch --> hasEdit{"yaml 有改动？"}
+  fixLabel --> hasEdit
+  skipBad --> hasEdit
+  keepUrl --> hasEdit
+  hasEdit -->|否| noSyncPr["不开 PR"]
+  hasEdit -->|是| openSyncPr["推送分支<br/>sync/winget-installers<br/>加上本次运行号<br/>向本仓库开 PR<br/>不推默认分支"]
+```
+
+### 通过 issue 添加软件包（简图）
+
+```mermaid
+flowchart TD
+  issueForm["添加软件包表单<br/>winget 包标识<br/>或 GitHub 仓库<br/>至少填一项<br/>也可手动填编号"] --> mayAdd{"是所有者，或有<br/>write、maintain<br/>或 admin？"}
+  mayAdd -->|否| denyStranger["跳过陌生人<br/>配置不改<br/>issue 保持打开"]
+  mayAdd -->|是| resolvePkg["到 winget-pkgs 解析<br/>已经合并的包"]
+  resolvePkg --> inWinget{"已经在 winget？"}
+  inWinget -->|否| notInWinget["还没进 winget<br/>issue 保持打开"]
+  inWinget -->|是| makeEntry["生成一条 yaml<br/>版本来源是<br/>GitHub Releases<br/>用最新 Release 代回<br/>再检查链接"]
+  makeEntry --> rejectEntry{"重复的 winget-id？<br/>含已注释条目<br/>近 90 天有其他<br/>自动更新账号？<br/>或无法模板化<br/>或链接打不开？"}
+  rejectEntry -->|是| stayOpen["整包跳过<br/>用中文说明原因<br/>issue 保持打开"]
+  rejectEntry -->|否| openAddPr["推送分支<br/>add-package/issue-编号<br/>向本仓库开 PR<br/>并中文评论 issue<br/>不推默认分支"]
+```
+
 ## 配置 `config/packages.yaml`
 
 `packages` 是一个列表。被注释掉的条目不会参与检查。
