@@ -17,19 +17,23 @@ from winget_lib import (
     build_komac_submit_command,
     build_komac_update_command,
     cleaned_manifest_problems,
+    classify_komac_submit_output,
     compare_versions,
     expand_config_installers,
+    extract_winget_pull_request_urls,
     find_duplicate_reason,
     github_asset_sha256,
     match_release_assets,
+    matching_pull_requests,
     needs_manifest_rewrite,
     normalize_arch,
     parse_installer_manifest,
     previous_coverage_gaps,
+    pull_request_state_label,
+    pull_request_url,
     rebuild_installer_manifest,
     select_latest_version,
     substitute_version,
-    title_matches_package,
     unique_urls,
     url_resolves,
     winget_package_dir,
@@ -265,10 +269,20 @@ class VersionChecker:
             print(f"  Warning: failed to search pull requests ({query}): {e}")
             return None
 
-    def _has_existing_pr(self, winget_id: str, version: str) -> bool:
-        """Skip when an open or merged PR already targets this package version.
+    def _log_existing_pr(self, pull_request: Dict[str, Any]) -> None:
+        state = pull_request_state_label(pull_request)
+        number = pull_request.get("number")
+        title = pull_request.get("title", "")
+        url = pull_request_url(pull_request)
+        print(f"  Found existing {state} PR #{number}: {title}")
+        if url:
+            print(f"  {url}")
 
-        A closed, unmerged PR does not count: that version can be submitted again.
+    def _has_existing_pr(self, winget_id: str, version: str) -> bool:
+        """Skip when an open, merged, or closed PR already targets this version.
+
+        Komac refuses to open another pull request for the same package version
+        and exits 0, including when the earlier request was closed without merge.
         Search failures do not block the run.
         """
         open_query = (
@@ -276,22 +290,22 @@ class VersionChecker:
         )
         open_items = self._search_pull_requests(open_query)
         if open_items:
-            for pr in open_items:
-                print(f"  Found existing open PR #{pr.get('number')}: {pr.get('title', '')}")
+            titled = matching_pull_requests(open_items, winget_id, version)
+            for pr in titled or open_items:
+                self._log_existing_pr(pr)
             return True
 
-        merged_query = (
-            f'repo:microsoft/winget-pkgs is:pr is:merged "{winget_id}" "{version}"'
+        # is:closed includes merged pull requests and ones closed without merge.
+        closed_query = (
+            f'repo:microsoft/winget-pkgs is:pr is:closed "{winget_id}" "{version}"'
         )
-        merged_items = self._search_pull_requests(merged_query)
-        if not merged_items:
+        closed_items = self._search_pull_requests(closed_query)
+        matched = matching_pull_requests(closed_items, winget_id, version)
+        if not matched:
             return False
-        for pr in merged_items:
-            title = pr.get("title", "")
-            if title_matches_package(title, winget_id, version):
-                print(f"  Found existing merged PR #{pr.get('number')}: {title}")
-                return True
-        return False
+        for pr in matched:
+            self._log_existing_pr(pr)
+        return True
 
     def _fetch_previous_installers(self, package: Dict, current_version: str) -> Optional[Dict[str, Any]]:
         """Load the latest merged installer manifest. None when it cannot be read."""
@@ -672,8 +686,12 @@ class VersionChecker:
             env["GITHUB_TOKEN"] = self.winget_pkgs_token
         return env
 
-    def _execute_komac_update(self, package_id: str, command: List[str]) -> bool:
-        """Run komac update --submit. False when the submission did not succeed."""
+    def _execute_komac_update(self, package_id: str, command: List[str]) -> str:
+        """Run komac update --submit.
+
+        Returns ``created``, ``skipped``, or ``failed``. A skip means Komac
+        declined because a pull request for this version already exists.
+        """
         print(f"Executing: {' '.join(command)}")
         try:
             result = subprocess.run(
@@ -685,27 +703,33 @@ class VersionChecker:
             )
         except subprocess.TimeoutExpired:
             print(f"komac update command timed out for {package_id}")
-            return False
+            return "failed"
         except Exception as e:
             print(f"Error executing komac update for {package_id}: {e}")
-            return False
+            return "failed"
 
-        combined = f"{result.stdout or ''}\n{result.stderr or ''}"
-        if result.returncode != 0:
-            print(f"komac failed for {package_id} with return code {result.returncode}")
-            print(f"STDOUT: {result.stdout}")
-            print(f"STDERR: {result.stderr}")
-            return False
-        if "created a" not in combined:
-            print(
-                f"komac for {package_id} exited 0 but did not report a created pull request"
+        status = classify_komac_submit_output(
+            result.returncode, result.stdout or "", result.stderr or ""
+        )
+        if status == "created":
+            print("Successfully executed komac")
+            print(result.stdout)
+            return "created"
+        if status == "skipped":
+            urls = extract_winget_pull_request_urls(
+                f"{result.stdout or ''}\n{result.stderr or ''}"
             )
-            print(f"STDOUT: {result.stdout}")
-            print(f"STDERR: {result.stderr}")
-            return False
-        print("Successfully executed komac")
-        print(result.stdout)
-        return True
+            url_text = f": {urls[0]}" if urls else ""
+            print(
+                f"Skipping update for {package_id}: komac left an existing "
+                f"pull request in place{url_text}"
+            )
+            print(result.stdout)
+            return "skipped"
+        print(f"komac failed for {package_id} with return code {result.returncode}")
+        print(f"STDOUT: {result.stdout}")
+        print(f"STDERR: {result.stderr}")
+        return "failed"
 
     def _sha256_of_url(self, url: str) -> str:
         """Hash an installer when the release asset digest and Komac output have none."""
@@ -824,10 +848,11 @@ class VersionChecker:
                 print(f"Skipping update for {pkg_id}: {duplicate}")
                 return True
             submit = build_komac_submit_command(output_dir)
-            if self._execute_komac_update(pkg_id, submit):
-                return True
-            self.submission_failures.append(pkg_id)
-            return False
+            status = self._execute_komac_update(pkg_id, submit)
+            if status == "failed":
+                self.submission_failures.append(pkg_id)
+                return False
+            return True
 
     def _submit_update(self, package: Dict, version: str, installers: List[Dict[str, Any]]) -> bool:
         """Validate, dry-run, and submit. False only when a submission was attempted and failed."""
@@ -853,10 +878,11 @@ class VersionChecker:
             print(f"Skipping update for {pkg_id}: {dry_reason}")
             return True
         command = build_komac_update_command(winget_id, version, urls, submit=True)
-        if self._execute_komac_update(pkg_id, command):
-            return True
-        self.submission_failures.append(pkg_id)
-        return False
+        status = self._execute_komac_update(pkg_id, command)
+        if status == "failed":
+            self.submission_failures.append(pkg_id)
+            return False
+        return True
 
     def run_checks(self) -> int:
         """Run version detection. Returns the number of failed submissions."""

@@ -1,0 +1,54 @@
+name: 添加软件包
+description: 把一个已经在 winget 里的软件包加入 config/packages.yaml
+title: "添加软件包: "
+labels:
+  - add-package
+body:
+  - type: markdown
+    attributes:
+      value: |
+        填写 **winget 包标识** 或 **GitHub 仓库**，至少一项。软件包必须已经在 [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) 的 master 上；还没进 winget 的新软件包不在这个流程里。
+
+        请用仓库所有者，或有 write / maintain / admin 权限的账号创建 issue。其他账号的请求会被跳过。
+  - type: input
+    id: winget-id
+    attributes:
+      label: winget 包标识
+      description: 例如 Casey.Just。与下方 GitHub 仓库二选一，也可以两项都填。
+      placeholder: Casey.Just
+    validations:
+      required: false
+  - type: input
+    id: github-repo
+    attributes:
+      label: GitHub 仓库
+      description: 例如 https://github.com/casey/just。安装包需要来自该仓库的 GitHub Releases。
+      placeholder: https://github.com/owner/repo
+    validations:
+      required: false
+  - type: input
+    id: installer-type
+    attributes:
+      label: 安装类型（可选）
+      description: 留空则使用清单里的 InstallerType。常见值：exe、msi、msix、appx、zip、inno、nullsoft、wix、burn、portable。
+      placeholder: zip
+    validations:
+      required: false
+  - type: dropdown
+    id: scope
+    attributes:
+      label: 安装范围（可选）
+      description: 只有需要区分 user / machine 时才选择。默认不写入 scope。
+      options:
+        - 不指定
+        - user
+        - machine
+    validations:
+      required: false
+  - type: textarea
+    id: notes
+    attributes:
+      label: 备注（可选）
+      description: 会写进配置注释和 Pull Request 说明，不参与版本检查。
+    validations:
+      required: false

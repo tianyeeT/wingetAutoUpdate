@@ -24,6 +24,7 @@ from ruamel.yaml.comments import CommentedMap
 
 from winget_lib import (
     expand_url,
+    github_read_token,
     parse_installer_manifest,
     plan_installer_updates,
     select_latest_version,
@@ -42,7 +43,8 @@ def _get(session: requests.Session, url: str, **kwargs: Any) -> requests.Respons
     timeout = kwargs.pop("timeout", 30)
     headers = dict(kwargs.pop("headers", {}) or {})
     host = urlparse(url).netloc.lower()
-    token = os.environ.get("GITHUB_TOKEN", "")
+    # WINGET_PKGS_TOKEN when set, otherwise GITHUB_TOKEN. See github_read_token.
+    token = github_read_token()
     if host == "api.github.com":
         headers.setdefault("Accept", "application/vnd.github+json")
     if token and host in ("api.github.com", "raw.githubusercontent.com"):

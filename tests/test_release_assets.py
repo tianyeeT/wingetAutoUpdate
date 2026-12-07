@@ -734,7 +734,7 @@ ManifestVersion: 1.10.0
         self.checker._has_existing_pr = lambda winget_id, version: False
         self.checker._resolve_update_installers = resolve
         self.checker._dry_run_duplicate_reason = lambda *args, **kwargs: None
-        self.checker._execute_komac_update = lambda package_id, command: False
+        self.checker._execute_komac_update = lambda package_id, command: "failed"
         self.assertEqual(self.checker.run_checks(), 1)
         self.assertEqual(self.checker.submission_failures, ["just"])
 

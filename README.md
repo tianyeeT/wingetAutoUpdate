@@ -1,8 +1,8 @@
 # wingetAutoUpdate
 
-定时检查 `config/packages.yaml` 里的软件包，把 GitHub 上的新版本提交到 [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs)。另外每周对照 winget 上已经合并的安装清单，把配置里缺少或标错的架构补进一份 Pull Request，供人工合并。
+定时检查 `config/packages.yaml` 里的软件包，把 GitHub 上的新版本提交到 [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs)。另外每周对照 winget 上已经合并的安装清单，把配置里缺少或标错的架构补进一份 Pull Request，供人工合并。也可以开一个 issue，把已经在 winget 里的软件包加进这份配置。
 
-两个 workflow 都不会直接推送到默认分支。更新 winget 清单由 Komac 向 `microsoft/winget-pkgs` 开 PR；同步配置由本仓库的 sync workflow 向本仓库开 PR。
+这些 workflow 都不会直接推送到默认分支。更新 winget 清单由 Komac 向 `microsoft/winget-pkgs` 开 PR；同步配置、以及通过 issue 添加软件包，都由本仓库的 workflow 向本仓库开 PR。
 
 ## 配置 `config/packages.yaml`
 
@@ -32,7 +32,7 @@
 `.github/workflows/winget-update.yml` 大约每天跑 12 次，也可以手动触发。它对每个包：
 
 1. 读取上游最新版本，并按数字顺序（不是字符串顺序）读取 winget-pkgs 里的最新版本目录。`1.10.0` 比 `1.9.0` 新。
-2. 如果这份版本的目录已经在 winget-pkgs 里，或者已经有 open / merged 的 PR，就跳过。关闭且未合并的 PR 不阻止再次提交。
+2. 如果这份版本的目录已经在 winget-pkgs 里，或者同一包和版本已经有 open、merged 或 closed 的 PR，就跳过并记下 PR 链接。Komac 遇到已有 PR（包括已关闭的）会退出 0 且不再开新 PR，这种情况也算跳过，不算提交失败。
 3. 读取上一版 installer manifest，把其中每个安装包 URL 里的旧版本换成新版本，并用 HEAD（失败则 GET）确认链接有效。这样 arm64 等行会各自拿到自己的 URL，而不是沿用上一次清单时被填成同一个 x64 链接。
 4. 无法从上一版清单得到完整且有效的 URL 时，回退到 `packages.yaml`，同样做可访问性检查。配置必须盖住上一版清单里的每个架构。
 5. 上面两步仍不完整（链接 404、版本号无法套进 URL，或上一版有的架构配置里没有）时，读取该包 GitHub `releases/latest`。tag 对不上这次要提交的版本时，改取 `releases/tags/<version>` 或 `releases/tags/v<version>`。只从资源里挑 Windows 安装包：扩展名是 exe、msi、msix、appx、zip、7z，或文件名含 win/windows，并排除 linux、macos、dmg、AppImage，以及校验和、签名文件。架构从文件名判断（x64/amd64/win64、x86/win32/ia32、arm64/aarch64；`x86_64` 算 x64）。同一架构有多个文件时，优先沿用上一版清单或配置里的安装类型（exe、zip、msi、7z）。只换了连字符和下划线的文件名（例如 `win-setup` 与 `win_setup`）视为同一个安装包。对不上或分不清的文件会跳过并写明原因。
@@ -82,6 +82,51 @@ python scripts/sync_installers.py --config config/packages.yaml --summary-file s
 ```
 
 确认之后再加 `--write` 更新 yaml。`--write` 也只改工作区文件。
+
+## 通过 issue 添加软件包
+
+`.github/workflows/add-package.yml` 在带 `add-package` 标签的 issue 被打开、编辑或打上该标签时运行，也可以用 `workflow_dispatch` 手动填 issue 编号。它只处理已经在 `microsoft/winget-pkgs` master 上的软件包。还没进 winget 的新软件包不在这个流程里。
+
+用仓库所有者，或有 write / maintain / admin 权限的账号开 issue，并选「添加软件包」表单。填写 **winget 包标识**（例如 `Casey.Just`）或 **GitHub 仓库**（例如 `https://github.com/casey/just`），至少一项。安装类型、安装范围和备注可以留空。陌生人开的 issue 会被跳过，配置不会改。
+
+脚本 `scripts/add_package.py` 复用同步任务里的清单读取和 URL 模板：
+
+1. 包标识：读取 winget-pkgs master 上最新版本的 installer manifest，从 `InstallerUrl` 或 `PackageUrl` 得到 GitHub 仓库。
+2. 只给了 GitHub 仓库：在 winget-pkgs 里搜索安装包 URL 指向该仓库的清单。找不到就说明还没进 winget，issue 保持打开。
+3. 按现有 schema 生成一条配置：`version-source` 固定为 GitHub Releases，清单里的每个架构各一条，URL 写成 `{version}`（文件名是 `1_2_3` 时用 `{version_underscore}`），并带上 `installer-type`。
+4. 用该仓库最新 Release 的版本代回模板，再用 HEAD（失败则 GET）确认链接能打开。模板化不了，或链接打不开，就整包跳过。
+5. `config/packages.yaml` 里已经有同一个 `winget-id`（包括被注释掉的条目）则拒绝重复添加。
+6. 最近 90 天内，如果这个包在 winget-pkgs 的提交或 PR 是由其他自动更新账号写的，就跳过，避免两边同时改清单。账号片段在 `scripts/add_package.py` 顶部的 `AUTOMATED_UPDATER_MARKERS`（Dumplings / SpecterShell、Anthelion、vedantmgoyal、wingetbot 一类）。只看作者，不看帮人合并的 committer。
+
+成功时，workflow 推送分支 `add-package/issue-<编号>`（不会推默认分支），打开 Pull Request，正文含 `Closes #<issue>`，并在 issue 里用中文留言。失败时用中文说明原因，issue 保持打开。
+
+目前只支持 GitHub Releases 作为版本来源。tag 需要是版本号，可以带一个 `v` 前缀。
+
+### 使用前需要做的设置
+
+1. 在本仓库创建一个名为 `add-package` 的 label。issue 表单只会套用已经存在的 label；workflow 也会尝试创建它，但第一次用表单之前需要先有这个 label。
+2. 打开仓库 Settings → Actions → General → Workflow permissions，勾选 **Allow GitHub Actions to create and approve pull requests**。没勾的话，`GITHUB_TOKEN` 不能在本仓库创建 Pull Request。
+3. 可选：已经用于向 winget-pkgs 提交更新的 secret `WINGET_PKGS_TOKEN`。配置了的话，读取 GitHub API 时会优先用它，减轻 `GITHUB_TOKEN` 的速率限制。不配置也可以跑。这个 token 只用来读，不用来向 winget-pkgs 提交新软件包。
+
+workflow 权限：
+
+```yaml
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+```
+
+`contents: write` 用来推送 `add-package/issue-*` 分支，`pull-requests: write` 用来创建或更新 PR，`issues: write` 用来评论 issue。用 Actions 自带的 `GITHUB_TOKEN` 即可。
+
+本地预览（不写文件、不开 PR）：
+
+```bash
+python scripts/add_package.py --config config/packages.yaml --winget-id Casey.Just --dry-run
+python scripts/add_package.py --config config/packages.yaml --github-repo https://github.com/casey/just --dry-run
+```
+
+确认之后再加 `--write`。`--write` 也只改工作区里的 yaml，不会提交。
 
 ## 测试
 
