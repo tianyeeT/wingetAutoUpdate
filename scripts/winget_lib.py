@@ -3,15 +3,23 @@
 Komac 2.14 copies every installer row from the previous winget manifest and
 fills each row from the URLs it was given. Passing fewer URLs than rows makes
 several architectures share one URL, which winget rejects as
-DuplicateInstallerEntry. These helpers build one URL per distinct installer
-and detect that collision before anything is submitted.
+DuplicateInstallerEntry. Omitting a URL does not remove the old row, and an
+extra URL for a new architecture is not added. These helpers build one URL per
+distinct installer, choose Windows assets from a GitHub release when templates
+miss, and rebuild a dry-run installer manifest so dropped rows are actually
+gone before ``komac submit``.
 """
 
 from __future__ import annotations
 
+import copy
 import os
 import re
+from io import StringIO
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+from ruamel.yaml import YAML
+from ruamel.yaml.comments import CommentedMap
 
 import requests
 import yaml
@@ -347,6 +355,7 @@ def parse_installer_manifest(text: str) -> Dict[str, Any]:
                 "scope": raw.get("Scope") or root_scope or "",
                 "locale": raw.get("InstallerLocale") or root_locale or "",
                 "url": url,
+                "sha256": str(raw.get("InstallerSha256") or ""),
             }
         )
     return {"version": version, "installers": installers}
@@ -511,6 +520,650 @@ def plan_installer_updates(
     return {"relabels": relabels, "adds": adds, "skipped": skipped, "notes": notes}
 
 
+_WINDOWS_INSTALLER_EXTENSIONS = {"exe", "msi", "msix", "appx", "zip", "7z"}
+_EXE_INSTALLER_TYPES = {"exe", "nullsoft", "inno", "burn"}
+_MSI_INSTALLER_TYPES = {"msi", "wix"}
+
+# Platform tokens and extensions that are not Windows installers. "win" is not
+# matched inside "winget" or "swing".
+_NON_WINDOWS_MARKERS = re.compile(
+    r"(?:^|[^a-z0-9])(?:linux|macos|osx|darwin|freebsd|android|appimage)(?:[^a-z0-9]|$)"
+    r"|\.(?:deb|rpm|dmg|pkg|appimage)(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+_NON_INSTALLER_NAME = re.compile(
+    r"(?:sha256|sha512|checksum|blockmap|\.sig$|\.asc$|\.txt$|\.zsync$|source[\W_]?code)",
+    re.IGNORECASE,
+)
+_ARCH_ARM64 = re.compile(r"aarch64|(?<![a-z0-9])arm64(?![a-z0-9])", re.IGNORECASE)
+_ARCH_X64 = re.compile(
+    r"x86[_-]64|(?<![a-z0-9])amd64(?![a-z0-9])|(?<![a-z0-9])win64(?![a-z0-9])|(?<![a-z0-9])x64(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_ARCH_X86 = re.compile(r"(?<![a-z0-9])(?:win32|ia32|x86)(?![a-z0-9])", re.IGNORECASE)
+
+
+def asset_extension(name: str) -> str:
+    """Return the installer extension, preserving compound suffixes like tar.gz."""
+    lower = (name or "").lower().split("?", 1)[0].rstrip("/")
+    lower = lower.rsplit("/", 1)[-1]
+    if lower.endswith(".tar.gz") or lower.endswith(".tar.zst"):
+        return lower.rsplit(".", 2)[-2] + "." + lower.rsplit(".", 1)[-1]
+    if "." not in lower:
+        return ""
+    return lower.rsplit(".", 1)[-1]
+
+
+def windows_installer_rejection(name: str, url: str = "") -> Optional[str]:
+    """Why ``name`` is not a Windows installer, or None when it is one.
+
+    A file qualifies when it uses an installer extension (exe, msi, msix, appx,
+    zip, 7z) or its name says win/windows, after linux, macOS, dmg, and
+    AppImage names are excluded. Checksums and metadata files are excluded
+    even when the name contains "win".
+    """
+    label = name or url.rsplit("/", 1)[-1]
+    text = f"{label} {url}"
+    if _NON_WINDOWS_MARKERS.search(text):
+        return "non-Windows platform marker"
+    if _NON_INSTALLER_NAME.search(label):
+        return "checksum, signature, or metadata file"
+    extension = asset_extension(label) or asset_extension(url)
+    if extension in _WINDOWS_INSTALLER_EXTENSIONS:
+        return None
+    if re.search(r"(?<![a-z0-9])win(?:dows|32|64)?(?![a-z0-9])", label, re.IGNORECASE):
+        return f"extension {extension or 'unknown'} is not a Windows installer type"
+    return "not a Windows installer name or extension"
+
+
+def infer_architecture(name: str) -> Optional[str]:
+    """Read x64, x86, or arm64 from a filename.
+
+    ``x86_64`` and ``amd64`` are x64. ``x86`` is not read out of ``x86_64`` or
+    ``amd64``. Names without one of these tokens return None instead of a guess.
+    """
+    if _ARCH_ARM64.search(name or ""):
+        return "arm64"
+    if _ARCH_X64.search(name or ""):
+        return "x64"
+    if _ARCH_X86.search(name or ""):
+        return "x86"
+    return None
+
+
+def file_type_of(url: str, installer_type: str = "", name: str = "") -> str:
+    """Coarse installer family used to prefer exe over zip over 7z."""
+    for source in (name, url):
+        extension = asset_extension(source)
+        if extension in _WINDOWS_INSTALLER_EXTENSIONS:
+            return extension
+    kind = (installer_type or "").strip().lower()
+    if kind in _EXE_INSTALLER_TYPES:
+        return "exe"
+    if kind in _MSI_INSTALLER_TYPES:
+        return "msi"
+    if kind in _WINDOWS_INSTALLER_EXTENSIONS:
+        return kind
+    return ""
+
+
+def _asset_basename(url_or_name: str) -> str:
+    return (url_or_name or "").split("?", 1)[0].rstrip("/").rsplit("/", 1)[-1]
+
+
+def _separator_key(filename: str) -> str:
+    """Compare installer names when only ``-`` and ``_`` differ."""
+    return re.sub(r"[-_]+", "_", _asset_basename(filename).lower())
+
+
+def github_asset_sha256(digest: Optional[str]) -> str:
+    """Uppercase hex from a GitHub asset ``digest`` such as ``sha256:abc``."""
+    text = (digest or "").strip()
+    if text.lower().startswith("sha256:"):
+        text = text.split(":", 1)[1].strip()
+    if re.fullmatch(r"[0-9a-fA-F]{64}", text):
+        return text.upper()
+    return ""
+
+
+def _release_asset_view(asset: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    name = str(asset.get("name") or _asset_basename(str(asset.get("url") or "")))
+    url = str(asset.get("url") or "")
+    reason = windows_installer_rejection(name, url)
+    if reason:
+        return None
+    return {
+        "name": name,
+        "url": url,
+        "sha256": github_asset_sha256(str(asset.get("sha256") or asset.get("digest") or "")),
+        "arch": infer_architecture(name),
+        "file_type": file_type_of(url, "", name),
+    }
+
+
+def _installer_from_previous(previous: Dict[str, Any], asset: Dict[str, Any]) -> Dict[str, Any]:
+    """Previous installer row pointed at a release asset."""
+    previous_type = file_type_of(
+        str(previous.get("url") or ""),
+        str(previous.get("installer_type") or ""),
+    )
+    installer_type = previous.get("installer_type") or asset["file_type"]
+    nested = previous.get("nested_installer_type") or ""
+    if asset["file_type"] and previous_type and asset["file_type"] != previous_type:
+        installer_type = asset["file_type"]
+        if asset["file_type"] not in ARCHIVE_INSTALLER_TYPES:
+            nested = ""
+    return {
+        "architecture": normalize_arch(previous.get("architecture")),
+        "installer_type": installer_type or "",
+        "nested_installer_type": nested or "",
+        "scope": previous.get("scope") or "",
+        "locale": previous.get("locale") or "",
+        "url": asset["url"],
+        "sha256": asset.get("sha256") or "",
+        "file_type": asset["file_type"],
+        "asset_name": asset["name"],
+    }
+
+
+def _installer_from_config(config: Dict[str, Any], asset: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "architecture": normalize_arch(config.get("architecture") or asset.get("arch")),
+        "installer_type": config.get("installer_type") or asset["file_type"] or "",
+        "nested_installer_type": config.get("nested_installer_type") or "",
+        "scope": config.get("scope") or "",
+        "locale": config.get("locale") or "",
+        "url": asset["url"],
+        "sha256": asset.get("sha256") or "",
+        "file_type": asset["file_type"],
+        "asset_name": asset["name"],
+        "new": True,
+    }
+
+
+def _installer_from_new_arch(asset: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "architecture": asset["arch"],
+        "installer_type": asset["file_type"] or "",
+        "nested_installer_type": "",
+        "scope": "",
+        "locale": "",
+        "url": asset["url"],
+        "sha256": asset.get("sha256") or "",
+        "file_type": asset["file_type"],
+        "asset_name": asset["name"],
+        "new": True,
+    }
+
+
+def _copy_sibling_metadata(selected: List[Dict[str, Any]]) -> None:
+    """New arches reuse nested-installer metadata from the sibling of the same file type."""
+    for installer in selected:
+        if not installer.get("new"):
+            continue
+        siblings = [
+            other
+            for other in selected
+            if other is not installer
+            and not other.get("new")
+            and other.get("file_type")
+            and other.get("file_type") == installer.get("file_type")
+        ]
+        if len(siblings) != 1:
+            continue
+        sibling = siblings[0]
+        for key in ("installer_type", "nested_installer_type", "scope", "locale"):
+            if not installer.get(key) and sibling.get(key):
+                installer[key] = sibling[key]
+
+
+def _name_matches_asset(asset: Dict[str, Any], expected_url: str) -> bool:
+    if not expected_url:
+        return False
+    if asset["url"] == expected_url:
+        return True
+    expected_name = _asset_basename(expected_url)
+    if not expected_name:
+        return False
+    return _separator_key(asset["name"]) == _separator_key(expected_name)
+
+
+def match_release_assets(
+    assets: Sequence[Dict[str, Any]],
+    previous: Sequence[Dict[str, Any]],
+    config_installers: Sequence[Dict[str, Any]],
+    *,
+    old_version: str,
+    new_version: str,
+) -> Dict[str, Any]:
+    """Choose Windows installers from GitHub release assets.
+
+    Previous-manifest filenames are tried first, including a hyphen/underscore
+    rename of the same name. An architecture is dropped only when the release
+    has no asset for it. A template that merely 404s is not enough: a renamed
+    file for that architecture is kept. Ambiguous files are ignored. When a
+    previous architecture is itself ambiguous, the package must be skipped, so
+    this returns no installers and no drops.
+
+    New architectures are included when one Windows installer clearly belongs
+    to that architecture. ``config_installers`` are already expanded for
+    ``new_version`` and are hints, not a requirement.
+    """
+    ignored: List[str] = []
+    windows: List[Dict[str, Any]] = []
+    for raw in assets:
+        viewed = _release_asset_view(raw)
+        if viewed is None:
+            name = str(raw.get("name") or raw.get("url") or "?")
+            reason = windows_installer_rejection(
+                str(raw.get("name") or ""),
+                str(raw.get("url") or ""),
+            )
+            ignored.append(f"{name}: {reason or 'ignored'}")
+            continue
+        windows.append(viewed)
+
+    expected_urls: List[str] = []
+    for installer in previous:
+        expected_urls.append(
+            substitute_version(str(installer.get("url") or ""), old_version, new_version) or ""
+        )
+
+    assigned: Dict[int, int] = {}
+    ambiguous: List[str] = []
+    ambiguous_prev = set()
+
+    for index, expected in enumerate(expected_urls):
+        if not expected:
+            continue
+        hits = [asset_index for asset_index, asset in enumerate(windows) if _name_matches_asset(asset, expected)]
+        if len(hits) == 1:
+            assigned[index] = hits[0]
+        elif len(hits) > 1:
+            names = ", ".join(windows[hit]["name"] for hit in hits)
+            arch = normalize_arch(previous[index].get("architecture")) or "?"
+            ambiguous.append(
+                f"architecture {arch}: {len(hits)} assets match { _asset_basename(expected) } ({names})"
+            )
+            ambiguous_prev.add(index)
+
+    def _used_assets() -> set:
+        return set(assigned.values())
+
+    for index, installer in enumerate(previous):
+        if index in assigned or index in ambiguous_prev:
+            continue
+        architecture = normalize_arch(installer.get("architecture"))
+        if not architecture:
+            continue
+        preferred = file_type_of(
+            str(installer.get("url") or ""),
+            str(installer.get("installer_type") or ""),
+        )
+        candidates = [
+            asset_index
+            for asset_index, asset in enumerate(windows)
+            if asset_index not in _used_assets() and asset["arch"] == architecture
+        ]
+        if not candidates:
+            continue
+        typed = [asset_index for asset_index in candidates if windows[asset_index]["file_type"] == preferred]
+        if len(candidates) > 1:
+            if len(typed) == 1:
+                assigned[index] = typed[0]
+            else:
+                names = ", ".join(windows[asset_index]["name"] for asset_index in candidates)
+                ambiguous.append(
+                    f"architecture {architecture}: {len(candidates)} Windows installers "
+                    f"and no unique {preferred or 'file'} match ({names})"
+                )
+                ambiguous_prev.add(index)
+            continue
+        only = candidates[0]
+        arch_already_covered = any(
+            normalize_arch(previous[other].get("architecture")) == architecture and other in assigned
+            for other in range(len(previous))
+        )
+        types_match = not preferred or windows[only]["file_type"] == preferred
+        if types_match or not arch_already_covered:
+            assigned[index] = only
+
+    unassigned = [
+        index
+        for index in range(len(previous))
+        if index not in assigned and index not in ambiguous_prev
+    ]
+    free_no_arch = [
+        asset_index
+        for asset_index, asset in enumerate(windows)
+        if asset_index not in _used_assets() and not asset["arch"]
+    ]
+    if unassigned and free_no_arch:
+        pairable: List[Tuple[int, int]] = []
+        blocked = False
+        for index in unassigned:
+            preferred = file_type_of(
+                str(previous[index].get("url") or ""),
+                str(previous[index].get("installer_type") or ""),
+            )
+            same_type_previous = [
+                other
+                for other in unassigned
+                if file_type_of(
+                    str(previous[other].get("url") or ""),
+                    str(previous[other].get("installer_type") or ""),
+                )
+                == preferred
+            ]
+            matches = [
+                asset_index
+                for asset_index in free_no_arch
+                if windows[asset_index]["file_type"] == preferred
+            ]
+            if len(same_type_previous) == 1 and len(matches) == 1:
+                pairable.append((index, matches[0]))
+            else:
+                blocked = True
+                arch = normalize_arch(previous[index].get("architecture")) or "?"
+                names = ", ".join(windows[asset_index]["name"] for asset_index in free_no_arch)
+                ambiguous.append(
+                    f"architecture {arch}: unmatched file {names or 'none'} is ambiguous"
+                )
+                ambiguous_prev.add(index)
+        if not blocked:
+            for index, asset_index in pairable:
+                assigned[index] = asset_index
+
+    if ambiguous:
+        return {"installers": [], "dropped": [], "ambiguous": ambiguous, "ignored": ignored}
+
+    selected: List[Dict[str, Any]] = []
+    for index, installer in enumerate(previous):
+        if index not in assigned:
+            continue
+        selected.append(_installer_from_previous(installer, windows[assigned[index]]))
+
+    used = _used_assets()
+    for asset_index, asset in enumerate(windows):
+        if asset_index in used:
+            continue
+        matched_config = None
+        for config in config_installers:
+            config_url = str(config.get("url") or "")
+            if _name_matches_asset(asset, config_url):
+                matched_config = config
+                break
+        if matched_config is None:
+            continue
+        candidate = _installer_from_config(matched_config, asset)
+        architecture = candidate["architecture"]
+        if any(item["architecture"] == architecture for item in selected):
+            ignored.append(
+                f"{asset['name']}: architecture {architecture} already has an installer"
+            )
+            used.add(asset_index)
+            continue
+        if any(identities_collide(candidate, item) for item in selected):
+            ignored.append(f"{asset['name']}: would duplicate an existing installer entry")
+            used.add(asset_index)
+            continue
+        selected.append(candidate)
+        used.add(asset_index)
+
+    grouped: Dict[str, List[int]] = {}
+    for asset_index, asset in enumerate(windows):
+        if asset_index in used or not asset["arch"]:
+            continue
+        if any(item["architecture"] == asset["arch"] for item in selected):
+            ignored.append(
+                f"{asset['name']}: architecture {asset['arch']} already has an installer"
+            )
+            used.add(asset_index)
+            continue
+        grouped.setdefault(asset["arch"], []).append(asset_index)
+
+    for architecture, asset_indexes in grouped.items():
+        chosen_indexes = asset_indexes
+        config_types = []
+        for config in config_installers:
+            if normalize_arch(config.get("architecture")) != architecture:
+                continue
+            config_types.append(
+                file_type_of(str(config.get("url") or ""), str(config.get("installer_type") or ""))
+            )
+        preferred = config_types[0] if len(set(config_types)) == 1 and config_types[0] else ""
+        if len(asset_indexes) > 1:
+            typed = [
+                asset_index
+                for asset_index in asset_indexes
+                if preferred and windows[asset_index]["file_type"] == preferred
+            ]
+            if len(typed) == 1:
+                chosen_indexes = typed
+            else:
+                names = ", ".join(windows[asset_index]["name"] for asset_index in asset_indexes)
+                ignored.append(
+                    f"{names}: ambiguous new architecture {architecture}; left out"
+                )
+                continue
+        for asset_index in asset_indexes:
+            if asset_index not in chosen_indexes:
+                ignored.append(
+                    f"{windows[asset_index]['name']}: not selected for new architecture {architecture}"
+                )
+        for asset_index in chosen_indexes:
+            selected.append(_installer_from_new_arch(windows[asset_index]))
+            used.add(asset_index)
+
+    for asset_index, asset in enumerate(windows):
+        if asset_index in used:
+            continue
+        if asset["arch"]:
+            ignored.append(
+                f"{asset['name']}: architecture {asset['arch']} was not selected"
+            )
+        else:
+            ignored.append(
+                f"{asset['name']}: no architecture in the filename and no unique "
+                "previous-manifest or config match"
+            )
+
+    _copy_sibling_metadata(selected)
+    dropped = [previous[index] for index in range(len(previous)) if index not in assigned]
+    return {
+        "installers": selected,
+        "dropped": dropped,
+        "ambiguous": [],
+        "ignored": ignored,
+    }
+
+
+def needs_manifest_rewrite(
+    previous: Sequence[Dict[str, Any]],
+    selected: Sequence[Dict[str, Any]],
+    dropped: Sequence[Dict[str, Any]],
+) -> bool:
+    """True when ``komac update --urls`` would keep a stale row or skip a new one."""
+    if dropped:
+        return True
+    previous_ids = [installer_identity(item) for item in previous]
+    for item in selected:
+        if installer_identity(item) not in previous_ids:
+            return True
+    return False
+
+
+def _round_trip_yaml() -> YAML:
+    yaml = YAML()
+    yaml.preserve_quotes = True
+    yaml.width = 4096
+    return yaml
+
+
+def _clone_installer_node(node: Any) -> CommentedMap:
+    cloned = CommentedMap()
+    for key, value in node.items():
+        cloned[key] = copy.deepcopy(value)
+    return cloned
+
+
+def _portable_command_alias(items: Sequence[Any]) -> str:
+    """Find PortableCommandAlias, including Komac's copy nested under a file entry."""
+    for node in items:
+        if not isinstance(node, dict):
+            continue
+        if node.get("PortableCommandAlias"):
+            return str(node.get("PortableCommandAlias"))
+        for entry in node.get("NestedInstallerFiles") or []:
+            if isinstance(entry, dict) and entry.get("PortableCommandAlias"):
+                return str(entry.get("PortableCommandAlias"))
+    return ""
+
+
+def _apply_portable_alias(node: CommentedMap, alias: str, installer: Dict[str, Any]) -> None:
+    """Put PortableCommandAlias back on the nested file Komac analyzed.
+
+    Zip installers store the alias on NestedInstallerFiles. A second inherited
+    row sometimes keeps the only copy, so removing that row would drop it.
+    """
+    if not alias:
+        return
+    files = node.get("NestedInstallerFiles")
+    if isinstance(files, list) and len(files) == 1 and isinstance(files[0], dict):
+        files[0].setdefault("PortableCommandAlias", alias)
+        node.pop("PortableCommandAlias", None)
+        return
+    nested = str(installer.get("nested_installer_type") or "").strip().lower()
+    kind = str(installer.get("installer_type") or "").strip().lower()
+    if nested == "portable" or kind == "portable":
+        node["PortableCommandAlias"] = alias
+
+
+def _template_score(node: Any, root: Any, installer: Dict[str, Any]) -> int:
+    node_url = str(node.get("InstallerUrl") or "")
+    node_arch = normalize_arch(str(node.get("Architecture") or ""))
+    desired_arch = normalize_arch(installer.get("architecture"))
+    desired_url = str(installer.get("url") or "")
+    desired_type = file_type_of(
+        desired_url,
+        str(installer.get("installer_type") or ""),
+        str(installer.get("asset_name") or ""),
+    )
+    node_type = file_type_of(
+        node_url,
+        str(node.get("InstallerType") or root.get("InstallerType") or ""),
+    )
+    nested = str(installer.get("nested_installer_type") or "").strip().lower()
+    node_nested = str(
+        node.get("NestedInstallerType") or root.get("NestedInstallerType") or ""
+    ).strip().lower()
+    score = 0
+    if desired_url and node_url == desired_url:
+        score += 8
+    if desired_arch and node_arch == desired_arch:
+        score += 4
+    if nested and node_nested == nested:
+        score += 2
+    if desired_type and node_type == desired_type:
+        score += 1
+    return score
+
+
+def rebuild_installer_manifest(
+    text: str,
+    selected: Sequence[Dict[str, Any]],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Replace the Installers list with ``selected``.
+
+    Komac's dry-run manifest still contains every previous architecture. SHA256
+    values Komac already computed are kept when the URL matches. Otherwise the
+    release asset digest on the selected installer is used. Returns
+    ``(None, reason)`` when a selected installer has no hash, because winget
+    rejects an installer row without InstallerSha256.
+    """
+    if not selected:
+        return None, "no installers selected for the cleaned manifest"
+    yaml = _round_trip_yaml()
+    try:
+        data = yaml.load(text or "")
+    except Exception as exc:
+        return None, f"installer manifest could not be parsed for rewrite: {exc}"
+    if not isinstance(data, dict) or not data.get("Installers"):
+        return None, "installer manifest has no Installers list to rewrite"
+    old_items = [item for item in data.get("Installers") or [] if isinstance(item, dict)]
+    portable_alias = _portable_command_alias(old_items)
+    rewritten = []
+    for installer in selected:
+        ranked = sorted(
+            old_items,
+            key=lambda node: _template_score(node, data, installer),
+            reverse=True,
+        )
+        if ranked and _template_score(ranked[0], data, installer) > 0:
+            node = _clone_installer_node(ranked[0])
+        elif old_items:
+            node = _clone_installer_node(old_items[0])
+        else:
+            node = CommentedMap()
+        url = str(installer.get("url") or "")
+        sha = ""
+        if str(node.get("InstallerUrl") or "") == url and node.get("InstallerSha256"):
+            sha = str(node.get("InstallerSha256"))
+        if not sha:
+            sha = github_asset_sha256(str(installer.get("sha256") or ""))
+        if not sha:
+            return None, f"missing InstallerSha256 for {installer.get('architecture')} {url}"
+        node["Architecture"] = normalize_arch(installer.get("architecture"))
+        node["InstallerUrl"] = url
+        node["InstallerSha256"] = sha.upper()
+        _apply_portable_alias(node, portable_alias, installer)
+        desired_type = file_type_of(url, str(installer.get("installer_type") or ""))
+        node_type = file_type_of(
+            url,
+            str(node.get("InstallerType") or data.get("InstallerType") or ""),
+        )
+        if desired_type and node_type and desired_type != node_type:
+            node["InstallerType"] = desired_type
+        rewritten.append(node)
+    data["Installers"] = rewritten
+    buffer = StringIO()
+    yaml.dump(data, buffer)
+    return buffer.getvalue(), None
+
+
+def cleaned_manifest_problems(
+    text: str,
+    selected: Sequence[Dict[str, Any]],
+    dropped: Sequence[Dict[str, Any]],
+) -> Optional[str]:
+    """Reject a cleaned manifest that still has a dropped architecture or a stale URL."""
+    parsed = parse_installer_manifest(text)
+    rows = parsed["installers"]
+    if len(rows) != len(list(selected)):
+        return (
+            "cleaned manifest installer count does not match the release selection "
+            f"({len(rows)} vs {len(list(selected))})"
+        )
+    reason = find_duplicate_reason(rows)
+    if reason:
+        return reason
+    found_urls = [item["url"] for item in rows]
+    for installer in selected:
+        if installer.get("url") not in found_urls:
+            return f"cleaned manifest is missing {installer.get('url')}"
+    found_arches = {item["architecture"] for item in rows}
+    selected_arches = {normalize_arch(item.get("architecture")) for item in selected}
+    selected_urls = {item.get("url") for item in selected}
+    for installer in dropped:
+        architecture = normalize_arch(installer.get("architecture"))
+        if architecture and architecture not in selected_arches and architecture in found_arches:
+            return f"cleaned manifest still contains dropped architecture {architecture}"
+        old_url = installer.get("url") or ""
+        if old_url and old_url not in selected_urls and old_url in found_urls:
+            return f"cleaned manifest still contains stale installer URL {old_url}"
+    return None
+
+
 def build_komac_update_command(
     winget_id: str,
     version: str,
@@ -541,6 +1194,16 @@ def build_komac_update_command(
     if submit:
         command.append("--submit")
     return command
+
+
+def build_komac_submit_command(manifest_dir: str) -> List[str]:
+    """Submit manifests Komac already wrote, without inheriting installer rows.
+
+    ``komac update`` always starts from the previous installer list. ``submit``
+    sends the YAML files in ``manifest_dir`` as they are. ``--yes`` skips the
+    interactive prompt (Komac 2.14 aliases it as ``--submit``).
+    """
+    return ["komac", "submit", manifest_dir, "--yes"]
 
 
 def winget_package_dir(winget_id: str) -> Optional[str]:
