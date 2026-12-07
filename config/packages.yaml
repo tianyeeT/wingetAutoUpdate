@@ -11,11 +11,10 @@ packages:
       pattern: ^v?(\d+\.\d+\.\d+)$
       tag-filter: ^v?\d+\.\d+\.\d+$
     installers:
-      - architecture: x64
+      - architecture: x86
         url: https://github.com/SadeghHayeri/GreenTunnel/releases/download/v{version}/GreenTunnel.Setup.{version}.exe
         installer-type: nullsoft
     skip-checks: []
-    
   # GEDKeeper
   - id: gedkeeper
     winget-id: Serg-Norseman.GEDKeeper
@@ -32,7 +31,6 @@ packages:
         url: https://github.com/Serg-Norseman/GEDKeeper/releases/download/v{version}/gedkeeper_{version}_win64.exe
         installer-type: nullsoft
     skip-checks: []
-  
   # Spotify Player
   - id: spotify-player
     winget-id: aome510.spotify-player  #
@@ -49,7 +47,6 @@ packages:
         url: https://github.com/aome510/spotify-player/releases/download/v{version}/spotify_player-x86_64-pc-windows-msvc.zip
         installer-type: zip
     skip-checks: []
-    
   # ML Player
   - id: ml-player
     winget-id: MarcoML.ml-player
@@ -66,7 +63,6 @@ packages:
         url: https://github.com/marcomolinaleija/ml-player-releases/releases/download/v{version}/ml-player-setup-{version}.exe
         installer-type: inno
     skip-checks: []
-    
   # MonMouse
   - id: monmouse
     winget-id: melon-masou.MonMouse
@@ -79,7 +75,7 @@ packages:
       pattern: ^v(\d+\.\d+\.\d+)$
       tag-filter: ^v\d+\.\d+\.\d+$
     installers:
-      - architecture: x86
+      - architecture: neutral
         url: https://github.com/melon-masou/MonMouse/releases/download/v{version}/monmouse-v{version}-windows.zip
         installer-type: zip
     skip-checks: []
@@ -131,6 +127,9 @@ packages:
     installers:
       - architecture: x64
         url: https://github.com/casey/just/releases/download/{version}/just-{version}-x86_64-pc-windows-msvc.zip
+        installer-type: zip
+      - architecture: arm64
+        url: https://github.com/casey/just/releases/download/{version}/just-{version}-aarch64-pc-windows-msvc.zip
         installer-type: zip
     skip-checks: []
 
@@ -237,6 +236,9 @@ packages:
       - architecture: x64
         url: https://github.com/flowscripter/example-cli/releases/download/v{version}/example-cli_Windows_x86_64.zip
         installer-type: zip
+      - architecture: arm64
+        url: https://github.com/flowscripter/example-cli/releases/download/v{version}/example-cli_Windows_arm64.zip
+        installer-type: zip
     skip-checks: []
 
   # template-bun-executable
@@ -254,6 +256,9 @@ packages:
       - architecture: x64
         url: https://github.com/flowscripter/template-bun-executable/releases/download/v{version}/template-bun-executable_Windows_x86_64.zip
         installer-type: zip
+      - architecture: arm64
+        url: https://github.com/flowscripter/template-bun-executable/releases/download/v{version}/template-bun-executable_Windows_arm64.zip
+        installer-type: zip
     skip-checks: []
 
   # fluxzy-cli
@@ -268,8 +273,14 @@ packages:
       pattern: ^v?(\d+\.\d+\.\d+\.\d+)$
       tag-filter: ^v?\d+\.\d+\.\d+\.\d+$
     installers:
-      - architecture: x64
+      - architecture: x86
         url: https://github.com/haga-rak/fluxzy.core/releases/download/v{version}/fluxzy-cli-{version}-win-x86.zip
+        installer-type: zip
+      - architecture: x64
+        url: https://github.com/haga-rak/fluxzy.core/releases/download/v{version}/fluxzy-cli-{version}-win-x64.zip
+        installer-type: zip
+      - architecture: arm64
+        url: https://github.com/haga-rak/fluxzy.core/releases/download/v{version}/fluxzy-cli-{version}-win-arm64.zip
         installer-type: zip
     skip-checks: []
 
@@ -308,6 +319,9 @@ packages:
       - architecture: x64
         url: https://github.com/sirjuddington/SLADE/releases/download/{version}/Setup_SLADE_{version}.exe
         installer-type: exe
+      - architecture: x86
+        url: https://github.com/sirjuddington/SLADE/releases/download/{version}/SLADE_{version}_win_x86_setup.exe
+        installer-type: inno
     skip-checks: []
 
   # Caprine
@@ -322,7 +336,7 @@ packages:
       pattern: ^v?(\d+\.\d+\.\d+)$
       tag-filter: ^v?\d+\.\d+\.\d+$
     installers:
-      - architecture: x64
+      - architecture: x86
         url: https://github.com/sindresorhus/caprine/releases/download/v{version}/Caprine-Setup-{version}.exe
         installer-type: exe
     skip-checks: []
@@ -427,6 +441,9 @@ packages:
       - architecture: x64
         url: https://github.com/geteduroam/windows-app/releases/download/v{version}/geteduroam.exe
         installer-type: exe
+      - architecture: arm64
+        url: https://github.com/geteduroam/windows-app/releases/download/v{version}/geteduroam_arm.exe
+        installer-type: portable
     skip-checks: []
 
   # CLIProxyAPI
@@ -461,6 +478,12 @@ packages:
       - architecture: x64
         url: https://github.com/opentofu/opentofu/releases/download/v{version}/tofu_{version}_windows_amd64.zip
         installer-type: zip
+      - architecture: x86
+        url: https://github.com/opentofu/opentofu/releases/download/v{version}/tofu_{version}_windows_386.zip
+        installer-type: zip
+      - architecture: arm64
+        url: https://github.com/opentofu/opentofu/releases/download/v{version}/tofu_{version}_windows_arm64.zip
+        installer-type: zip
     skip-checks: []
 
   # Cherry Studio
@@ -494,6 +517,9 @@ packages:
     installers:
       - architecture: x64
         url: https://github.com/QuestPackageManager/QPM.CLI/releases/download/v{version}/installer-windows-x64.zip
+        installer-type: zip
+      - architecture: arm64
+        url: https://github.com/QuestPackageManager/QPM.CLI/releases/download/v{version}/qpm-windows-arm64.zip
         installer-type: zip
     skip-checks: []
 
@@ -543,7 +569,7 @@ packages:
       pattern: ^(\d+\.\d+\.\d+)$
       tag-filter: ^\d+\.\d+\.\d+$
     installers:
-      - architecture: x64
+      - architecture: x86
         url: https://github.com/nikpapa/Palamedes/releases/download/{version}/Palamedes_install_{version}.exe
         installer-type: exe
     skip-checks: []
@@ -563,6 +589,9 @@ packages:
       - architecture: x64
         url: https://github.com/nrittsti/ntag/releases/download/v{version}/ntag-{version}-win_bin.zip
         installer-type: zip
+      - architecture: x86
+        url: https://github.com/nrittsti/ntag/releases/download/v{version}/ntag-{version}-win-setup.exe
+        installer-type: nullsoft
     skip-checks: []
 
   # qaac
@@ -578,6 +607,9 @@ packages:
       tag-filter: ^v?\d+\.\d+\.\d+$
     installers:
       - architecture: x64
+        url: https://github.com/nu774/qaac/releases/download/v{version}/qaac_{version}.zip
+        installer-type: zip
+      - architecture: x86
         url: https://github.com/nu774/qaac/releases/download/v{version}/qaac_{version}.zip
         installer-type: zip
     skip-checks: []
@@ -598,7 +630,6 @@ packages:
         url: https://github.com/bostrot/wsl2-distro-manager/releases/download/v{version}/wsl2-distro-manager-v{version}.zip
         installer-type: zip
     skip-checks: []
-    
   # UWSCR
   - id: uwscr
     winget-id: stuncloud.uwscr
@@ -613,6 +644,9 @@ packages:
     installers:
       - architecture: x64
         url: https://github.com/stuncloud/UWSCR/releases/download/{version}/UWSCRx64.zip
+        installer-type: zip
+      - architecture: x86
+        url: https://github.com/stuncloud/UWSCR/releases/download/{version}/UWSCRx86.zip
         installer-type: zip
     skip-checks: []
 
