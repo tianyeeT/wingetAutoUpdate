@@ -32,7 +32,7 @@
 `.github/workflows/winget-update.yml` 大约每天跑 12 次，也可以手动触发。它对每个包：
 
 1. 读取上游最新版本，并按数字顺序（不是字符串顺序）读取 winget-pkgs 里的最新版本目录。`1.10.0` 比 `1.9.0` 新。
-2. 如果这份版本的目录已经在 winget-pkgs 里，或者已经有 open / merged 的 PR，就跳过。关闭且未合并的 PR 不阻止再次提交。
+2. 如果这份版本的目录已经在 winget-pkgs 里，或者同一包和版本已经有 open、merged 或 closed 的 PR，就跳过并记下 PR 链接。Komac 遇到已有 PR（包括已关闭的）会退出 0 且不再开新 PR，这种情况也算跳过，不算提交失败。
 3. 读取上一版 installer manifest，把其中每个安装包 URL 里的旧版本换成新版本，并用 HEAD（失败则 GET）确认链接有效。这样 arm64 等行会各自拿到自己的 URL，而不是沿用上一次清单时被填成同一个 x64 链接。
 4. 无法从上一版清单推导时，回退到 `packages.yaml`。若配置盖不住上一版清单里的架构，则跳过，避免 Komac 造出重复的 installer。
 5. 交给 Komac 的 URL 每种安装包只保留一个（架构，再加上安装类型和 scope）。同一文件给 user / machine 两个 scope 用时，URL 只传一次。

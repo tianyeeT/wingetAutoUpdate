@@ -592,3 +592,75 @@ def title_matches_package(title: str, winget_id: str, version: str) -> bool:
     if not title or winget_id not in title:
         return False
     return bool(version_token_pattern(version).search(title))
+
+
+def pull_request_state_label(pull_request: Dict[str, Any]) -> str:
+    """Label a search result as open, merged, or closed."""
+    if str(pull_request.get("state") or "").lower() == "open":
+        return "open"
+    merged_at = (pull_request.get("pull_request") or {}).get("merged_at")
+    if merged_at:
+        return "merged"
+    return "closed"
+
+
+def pull_request_url(pull_request: Dict[str, Any]) -> str:
+    return str(pull_request.get("html_url") or pull_request.get("url") or "")
+
+
+def matching_pull_requests(
+    items: Optional[Sequence[Dict[str, Any]]], winget_id: str, version: str
+) -> List[Dict[str, Any]]:
+    """Search hits whose title is this package and this exact version."""
+    if not items:
+        return []
+    return [
+        item
+        for item in items
+        if title_matches_package(str(item.get("title") or ""), winget_id, version)
+    ]
+
+
+_PR_URL_PATTERN = re.compile(r"https://github\.com/microsoft/winget-pkgs/pull/\d+")
+
+
+def extract_winget_pull_request_urls(text: str) -> List[str]:
+    """Pull request URLs mentioned in Komac output, in order, without duplicates."""
+    found: List[str] = []
+    for match in _PR_URL_PATTERN.findall(text or ""):
+        if match not in found:
+            found.append(match)
+    return found
+
+
+def komac_declined_existing_pr(text: str) -> bool:
+    """True when Komac exited without opening a PR because one already exists.
+
+    Komac 2.14 prints ``There is already a closed pull request ...`` and exits 0
+    in CI when a closed, open, or merged pull request covers the same version.
+    """
+    lowered = (text or "").lower()
+    if "pull request" not in lowered:
+        return False
+    if "there is already" in lowered:
+        return True
+    if "already exists" in lowered:
+        return True
+    return False
+
+
+def classify_komac_submit_output(returncode: int, stdout: str, stderr: str) -> str:
+    """Classify a ``komac update --submit`` result.
+
+    ``created`` means Komac reported a new pull request.
+    ``skipped`` means it declined because a pull request already exists.
+    ``failed`` means a non-zero exit or an unexpected successful exit with no PR.
+    """
+    if returncode != 0:
+        return "failed"
+    combined = f"{stdout or ''}\n{stderr or ''}"
+    if "created a" in combined:
+        return "created"
+    if komac_declined_existing_pr(combined):
+        return "skipped"
+    return "failed"
