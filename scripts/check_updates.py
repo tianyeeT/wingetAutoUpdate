@@ -1,3 +1,4 @@
+import hashlib
 import os
 import re
 import shutil
@@ -13,12 +14,19 @@ import requests
 import yaml
 
 from winget_lib import (
+    build_komac_submit_command,
     build_komac_update_command,
+    cleaned_manifest_problems,
     compare_versions,
     expand_config_installers,
     find_duplicate_reason,
+    github_asset_sha256,
+    match_release_assets,
+    needs_manifest_rewrite,
+    normalize_arch,
     parse_installer_manifest,
     previous_coverage_gaps,
+    rebuild_installer_manifest,
     select_latest_version,
     substitute_version,
     title_matches_package,
@@ -41,6 +49,9 @@ class VersionChecker:
         self._version_dirs_by_id: Dict[str, List[str]] = {}
         self._latest_dir_by_id: Dict[str, str] = {}
         self.submission_failures: List[str] = []
+        # Per-package release matching result used when Komac must not inherit rows.
+        self._manifest_plans: Dict[str, Dict[str, Any]] = {}
+        self._release_reported = False
 
     def _load_config(self, config_path: str) -> Dict:
         """加载配置文件"""
@@ -348,16 +359,217 @@ class VersionChecker:
                 return False
         return True
 
+    def _remember_plan(
+        self,
+        package: Dict,
+        previous: List[Dict[str, Any]],
+        selected: List[Dict[str, Any]],
+        dropped: List[Dict[str, Any]],
+    ) -> None:
+        self._manifest_plans[package["id"]] = {
+            "previous": previous,
+            "selected": selected,
+            "dropped": dropped,
+            "rewrite": needs_manifest_rewrite(previous, selected, dropped),
+        }
+
+    def _config_failure_reason(
+        self,
+        package: Dict,
+        previous: List[Dict[str, Any]],
+        config_installers: List[Dict[str, Any]],
+    ) -> Optional[str]:
+        if not config_installers:
+            return "no installer URLs configured"
+        if not self._config_urls_ok(package, config_installers):
+            return "installer URL check failed"
+        if previous:
+            gaps = previous_coverage_gaps(previous, config_installers)
+            if gaps:
+                return (
+                    "config installers do not cover previous manifest architecture(s) "
+                    + ", ".join(gaps)
+                )
+        return find_duplicate_reason(config_installers)
+
+    def _use_installers(
+        self,
+        package: Dict,
+        previous: List[Dict[str, Any]],
+        selected: List[Dict[str, Any]],
+        *,
+        dropped: Optional[List[Dict[str, Any]]] = None,
+        headline: str,
+    ) -> Optional[List[Dict[str, Any]]]:
+        reason = find_duplicate_reason(selected)
+        if reason:
+            print(f"Skipping update for {package['id']}: {reason}")
+            return None
+        print(f"  {headline}")
+        for item in selected:
+            print(f"    {item.get('architecture')}: {item.get('url')}")
+        self._remember_plan(package, previous, selected, dropped or [])
+        return selected
+
+    def _release_tag_version(self, tag: str, package: Dict) -> Optional[str]:
+        parser = package.get("version-parser") or {}
+        if parser:
+            return self._parse_version(tag, parser)
+        stripped = re.sub(r"^[vV]", "", (tag or "").strip())
+        return stripped or None
+
+    def _fetch_release_for_version(self, package: Dict, version: str) -> Optional[Dict[str, Any]]:
+        """Latest release, or the release tagged with ``version`` when latest is newer."""
+        source = package.get("version-source") or {}
+        if source.get("type") != "github":
+            return None
+        owner = source.get("owner")
+        repo = source.get("repo")
+        if not owner or not repo:
+            return None
+        latest_url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
+        try:
+            response = self._get(latest_url, timeout=30)
+        except Exception as exc:
+            print(f"  GitHub release lookup failed for {owner}/{repo}: {exc}")
+            return None
+        if response.status_code == 200:
+            data = response.json()
+            parsed = self._release_tag_version(str(data.get("tag_name") or ""), package)
+            if parsed and compare_versions(parsed, version) == 0:
+                return data
+            print(
+                f"  releases/latest tag {data.get('tag_name')} is not {version}; "
+                "trying the tag for this version"
+            )
+        elif response.status_code != 404:
+            print(
+                f"  GitHub releases/latest for {owner}/{repo} returned {response.status_code}"
+            )
+        for tag in (version, f"v{version}"):
+            tag_url = f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}"
+            try:
+                tagged = self._get(tag_url, timeout=30)
+            except Exception as exc:
+                print(f"  GitHub release {tag} lookup failed for {owner}/{repo}: {exc}")
+                continue
+            if tagged.status_code != 200:
+                continue
+            data = tagged.json()
+            parsed = self._release_tag_version(str(data.get("tag_name") or ""), package)
+            if parsed and compare_versions(parsed, version) == 0:
+                return data
+        print(f"  No GitHub release whose tag matches version {version} for {owner}/{repo}")
+        return None
+
+    def _log_release_asset_notes(self, matched: Dict[str, Any], version: str) -> None:
+        for note in matched.get("ignored") or []:
+            print(f"  Ignoring release asset: {note}")
+        kept_arches = {
+            normalize_arch(item.get("architecture"))
+            for item in matched.get("installers") or []
+        }
+        for installer in matched.get("dropped") or []:
+            architecture = normalize_arch(installer.get("architecture")) or "?"
+            kind = installer.get("installer_type") or ""
+            nested = installer.get("nested_installer_type") or ""
+            detail = f"{kind}/{nested}" if kind and nested else kind
+            if architecture not in kept_arches:
+                print(
+                    f"  Dropping architecture {architecture}: gone from release {version} "
+                    "(no Windows installer asset). "
+                    "It will be removed from the submitted manifest."
+                )
+            else:
+                label = f"{architecture} {detail}".strip()
+                print(
+                    f"  Dropping {label}: gone from release {version} "
+                    f"(no matching asset). Other {architecture} installers are still submitted."
+                )
+
+    def _installers_from_release(
+        self,
+        package: Dict,
+        previous: List[Dict[str, Any]],
+        config_installers: List[Dict[str, Any]],
+        old_version: str,
+        new_version: str,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Third URL source: GitHub release assets for the version being submitted."""
+        pkg_id = package["id"]
+        if not previous:
+            print(f"  Not using GitHub release assets for {pkg_id}: previous installer manifest is unavailable")
+            return None
+        release = self._fetch_release_for_version(package, new_version)
+        if not release:
+            return None
+        tag = str(release.get("tag_name") or new_version)
+        raw_assets = []
+        for asset in release.get("assets") or []:
+            if not isinstance(asset, dict):
+                continue
+            url = str(asset.get("browser_download_url") or "")
+            name = str(asset.get("name") or "")
+            if not url:
+                continue
+            raw_assets.append(
+                {
+                    "name": name or url.rsplit("/", 1)[-1],
+                    "url": url,
+                    "digest": asset.get("digest") or "",
+                    "sha256": github_asset_sha256(str(asset.get("digest") or "")),
+                }
+            )
+        matched = match_release_assets(
+            raw_assets,
+            previous,
+            config_installers,
+            old_version=old_version,
+            new_version=new_version,
+        )
+        self._log_release_asset_notes(matched, tag)
+        if matched["ambiguous"]:
+            print(
+                f"Skipping update for {pkg_id}: ambiguous GitHub release assets; "
+                + "; ".join(matched["ambiguous"])
+            )
+            self._release_reported = True
+            return None
+        selected = matched["installers"]
+        if not selected:
+            print(
+                f"Skipping update for {pkg_id}: GitHub release {tag} has no usable Windows installer"
+            )
+            self._release_reported = True
+            return None
+        if not self._config_urls_ok(package, selected):
+            print(
+                f"Skipping update for {pkg_id}: release installer URL check failed; "
+                "not dropping architectures based on an unverified asset"
+            )
+            self._release_reported = True
+            return None
+        self._release_reported = True
+        return self._use_installers(
+            package,
+            previous,
+            selected,
+            dropped=matched["dropped"],
+            headline=f"Using installer URLs from GitHub release {tag}",
+        )
+
     def _resolve_update_installers(
         self, package: Dict, current_version: str, new_version: str
     ) -> Optional[List[Dict[str, Any]]]:
         """Installers to hand to Komac, or None when the package must be skipped.
 
-        Prefer URLs built from the previous manifest so every architecture keeps
-        its own file. Fall back to config installers when that is not possible,
-        and refuse the update when those URLs would not cover the previous rows.
+        Order is the previous manifest, then ``packages.yaml``, then GitHub
+        release assets when those two do not produce a complete verified set.
+        An architecture is dropped only when the release assets confirm it is
+        gone, not because a templated URL returned 404.
         """
         pkg_id = package["id"]
+        self._manifest_plans.pop(pkg_id, None)
         manifest = self._fetch_previous_installers(package, current_version)
         previous = manifest["installers"] if manifest else []
         old_version = (manifest or {}).get("version") or current_version
@@ -367,43 +579,38 @@ class VersionChecker:
         else:
             derived = self._derive_from_previous(previous, old_version, new_version)
             if derived is not None:
-                print(f"  Installer URLs derived from winget manifest {old_version}")
-                for item in derived:
-                    print(f"    {item.get('architecture')}: {item.get('url')}")
-                reason = find_duplicate_reason(derived)
-                if reason:
-                    print(f"Skipping update for {pkg_id}: {reason}")
-                    return None
-                return derived
+                return self._use_installers(
+                    package,
+                    previous,
+                    derived,
+                    headline=f"Installer URLs derived from winget manifest {old_version}",
+                )
             print(
                 "  Could not derive every installer URL from the previous manifest; "
                 "falling back to config"
             )
 
         config_installers = expand_config_installers(package.get("installers") or [], new_version)
-        if not config_installers:
-            print(f"Skipping update for {pkg_id}: no installer URLs configured")
+        config_failure = self._config_failure_reason(package, previous, config_installers)
+        if config_failure is None:
+            return self._use_installers(
+                package,
+                previous,
+                config_installers,
+                headline="Using installer URLs from config",
+            )
+
+        print(f"  Config installers are not a complete set: {config_failure}")
+        self._release_reported = False
+        from_release = self._installers_from_release(
+            package, previous, config_installers, old_version, new_version
+        )
+        if from_release is not None:
+            return from_release
+        if self._release_reported:
             return None
-        if not self._config_urls_ok(package, config_installers):
-            print(f"Skipping update for {pkg_id}: installer URL check failed")
-            return None
-        if previous:
-            gaps = previous_coverage_gaps(previous, config_installers)
-            if gaps:
-                print(
-                    f"Skipping update for {pkg_id}: config installers do not cover "
-                    f"previous manifest architecture(s) {', '.join(gaps)}; "
-                    "submitting would duplicate installer entries"
-                )
-                return None
-        reason = find_duplicate_reason(config_installers)
-        if reason:
-            print(f"Skipping update for {pkg_id}: {reason}")
-            return None
-        print("  Using installer URLs from config")
-        for item in config_installers:
-            print(f"    {item.get('architecture')}: {item.get('url')}")
-        return config_installers
+        print(f"Skipping update for {pkg_id}: {config_failure}")
+        return None
 
     def _duplicate_reason_in_output(self, output_dir: str, stdout: str) -> Optional[str]:
         texts: List[str] = []
@@ -485,20 +692,142 @@ class VersionChecker:
 
         combined = f"{result.stdout or ''}\n{result.stderr or ''}"
         if result.returncode != 0:
-            print(f"komac update failed for {package_id} with return code {result.returncode}")
+            print(f"komac failed for {package_id} with return code {result.returncode}")
             print(f"STDOUT: {result.stdout}")
             print(f"STDERR: {result.stderr}")
             return False
         if "created a" not in combined:
             print(
-                f"komac update for {package_id} exited 0 but did not report a created pull request"
+                f"komac for {package_id} exited 0 but did not report a created pull request"
             )
             print(f"STDOUT: {result.stdout}")
             print(f"STDERR: {result.stderr}")
             return False
-        print("Successfully executed komac update")
+        print("Successfully executed komac")
         print(result.stdout)
         return True
+
+    def _sha256_of_url(self, url: str) -> str:
+        """Hash an installer when the release asset digest and Komac output have none."""
+        try:
+            response = self.session.get(url, timeout=120, stream=True)
+        except Exception as exc:
+            print(f"  Could not download {url} to hash it: {exc}")
+            return ""
+        try:
+            if response.status_code >= 400:
+                print(f"  Could not download {url} to hash it: HTTP {response.status_code}")
+                return ""
+            digest = hashlib.sha256()
+            for chunk in response.iter_content(1024 * 1024):
+                if chunk:
+                    digest.update(chunk)
+            return digest.hexdigest().upper()
+        finally:
+            response.close()
+
+    def _ensure_installer_sha256(self, installers: List[Dict[str, Any]], manifest_text: str) -> None:
+        known = {
+            item["url"]: item.get("sha256") or ""
+            for item in parse_installer_manifest(manifest_text)["installers"]
+            if item.get("url") and item.get("sha256")
+        }
+        for installer in installers:
+            if github_asset_sha256(str(installer.get("sha256") or "")):
+                installer["sha256"] = github_asset_sha256(str(installer.get("sha256") or ""))
+                continue
+            inherited = github_asset_sha256(known.get(installer.get("url") or "", ""))
+            if inherited:
+                installer["sha256"] = inherited
+                continue
+            print(f"  Hashing installer {installer.get('url')}")
+            installer["sha256"] = self._sha256_of_url(str(installer.get("url") or ""))
+
+    def _installer_manifest_path(self, output_dir: str) -> Optional[Path]:
+        matches: List[Path] = []
+        for path in Path(output_dir).rglob("*.yaml"):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if "Installers:" in text and "InstallerUrl:" in text:
+                matches.append(path)
+        if not matches:
+            return None
+        for path in matches:
+            if path.name.endswith(".installer.yaml"):
+                return path
+        return matches[0]
+
+    def _submit_rewritten_manifests(
+        self,
+        package: Dict,
+        version: str,
+        installers: List[Dict[str, Any]],
+        dropped: List[Dict[str, Any]],
+    ) -> bool:
+        """Dry-run, delete inherited rows Komac kept, then submit that directory.
+
+        Komac 2.14 ``update`` has no flag that removes an installer architecture.
+        ``--urls`` only rematches new files onto the previous rows, so a missing
+        architecture stays in the manifest (and a new one is not added). The
+        dry-run YAML is rewritten and passed to ``komac submit --yes``.
+        """
+        pkg_id = package["id"]
+        winget_id = package["winget-id"]
+        if shutil.which("komac") is None:
+            print(
+                f"Skipping update for {pkg_id}: Komac is not installed, so inherited "
+                "installer rows cannot be removed safely"
+            )
+            return True
+        urls = unique_urls(installers)
+        with tempfile.TemporaryDirectory(prefix="komac-dry-run-") as output_dir:
+            command = build_komac_update_command(
+                winget_id, version, urls, dry_run=True, output=output_dir
+            )
+            print(f"  Dry-run: {' '.join(command)}")
+            try:
+                result = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                    env=self._komac_env(),
+                )
+            except subprocess.TimeoutExpired:
+                print(f"Skipping update for {pkg_id}: komac dry-run timed out")
+                return True
+            except Exception as exc:
+                print(f"Skipping update for {pkg_id}: komac dry-run failed: {exc}")
+                return True
+            if result.returncode != 0:
+                print(f"  komac dry-run failed with return code {result.returncode}")
+                print(f"  STDOUT: {result.stdout}")
+                print(f"  STDERR: {result.stderr}")
+                print(f"Skipping update for {pkg_id}: komac dry-run exited {result.returncode}")
+                return True
+            manifest_path = self._installer_manifest_path(output_dir)
+            if manifest_path is None:
+                print(f"Skipping update for {pkg_id}: komac dry-run did not write an installer manifest")
+                return True
+            original = manifest_path.read_text(encoding="utf-8")
+            self._ensure_installer_sha256(installers, original)
+            rewritten, rewrite_error = rebuild_installer_manifest(original, installers)
+            if rewritten is None:
+                print(f"Skipping update for {pkg_id}: {rewrite_error}")
+                return True
+            problem = cleaned_manifest_problems(rewritten, installers, dropped)
+            if problem:
+                print(f"Skipping update for {pkg_id}: {problem}")
+                return True
+            manifest_path.write_text(rewritten, encoding="utf-8")
+            duplicate = self._duplicate_reason_in_output(output_dir, result.stdout or "")
+            if duplicate:
+                print(f"Skipping update for {pkg_id}: {duplicate}")
+                return True
+            submit = build_komac_submit_command(output_dir)
+            if self._execute_komac_update(pkg_id, submit):
+                return True
+            self.submission_failures.append(pkg_id)
+            return False
 
     def _submit_update(self, package: Dict, version: str, installers: List[Dict[str, Any]]) -> bool:
         """Validate, dry-run, and submit. False only when a submission was attempted and failed."""
@@ -508,9 +837,17 @@ class VersionChecker:
         if reason:
             print(f"Skipping update for {pkg_id}: {reason}")
             return True
+        plan = self._manifest_plans.get(pkg_id) or {}
         urls = unique_urls(installers)
         if len(urls) != len([item for item in installers if item.get("url")]):
             print(f"  Passing {len(urls)} distinct URL(s) for {len(installers)} installer row(s)")
+        if plan.get("rewrite"):
+            return self._submit_rewritten_manifests(
+                package,
+                version,
+                installers,
+                plan.get("dropped") or [],
+            )
         dry_reason = self._dry_run_duplicate_reason(winget_id, version, urls)
         if dry_reason:
             print(f"Skipping update for {pkg_id}: {dry_reason}")

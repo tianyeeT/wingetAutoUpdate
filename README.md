@@ -34,10 +34,13 @@
 1. 读取上游最新版本，并按数字顺序（不是字符串顺序）读取 winget-pkgs 里的最新版本目录。`1.10.0` 比 `1.9.0` 新。
 2. 如果这份版本的目录已经在 winget-pkgs 里，或者已经有 open / merged 的 PR，就跳过。关闭且未合并的 PR 不阻止再次提交。
 3. 读取上一版 installer manifest，把其中每个安装包 URL 里的旧版本换成新版本，并用 HEAD（失败则 GET）确认链接有效。这样 arm64 等行会各自拿到自己的 URL，而不是沿用上一次清单时被填成同一个 x64 链接。
-4. 无法从上一版清单推导时，回退到 `packages.yaml`。若配置盖不住上一版清单里的架构，则跳过，避免 Komac 造出重复的 installer。
-5. 交给 Komac 的 URL 每种安装包只保留一个（架构，再加上安装类型和 scope）。同一文件给 user / machine 两个 scope 用时，URL 只传一次。
-6. 用 Komac 2.14 的 `komac update --dry-run --output <目录>` 生成清单并检查重复项（相同的安装类型、架构、locale，且 scope 没有区分开）。有重复就跳过，不会加 `--submit`。
-7. 通过后再执行 `komac update ... --submit`。全部包处理完之后，只要有一次提交失败，job 就以非 0 退出。
+4. 无法从上一版清单得到完整且有效的 URL 时，回退到 `packages.yaml`，同样做可访问性检查。配置必须盖住上一版清单里的每个架构。
+5. 上面两步仍不完整（链接 404、版本号无法套进 URL，或上一版有的架构配置里没有）时，读取该包 GitHub `releases/latest`。tag 对不上这次要提交的版本时，改取 `releases/tags/<version>` 或 `releases/tags/v<version>`。只从资源里挑 Windows 安装包：扩展名是 exe、msi、msix、appx、zip、7z，或文件名含 win/windows，并排除 linux、macos、dmg、AppImage，以及校验和、签名文件。架构从文件名判断（x64/amd64/win64、x86/win32/ia32、arm64/aarch64；`x86_64` 算 x64）。同一架构有多个文件时，优先沿用上一版清单或配置里的安装类型（exe、zip、msi、7z）。只换了连字符和下划线的文件名（例如 `win-setup` 与 `win_setup`）视为同一个安装包。对不上或分不清的文件会跳过并写明原因。
+6. 上一版清单里的某个架构，在新 release 的资源里确认已经不存在，就从这次提交里去掉，并写明是因为新版本不再提供。仅仅是模板 URL 返回 404、但 release 里仍有改名后的同架构文件时，不会去掉。读不到 release 时也不去掉，整包跳过。
+7. 新 release 里多出来、且能明确判断的 Windows 架构（例如 arm64）会一并提交，不要求 `packages.yaml` 事先写上。
+8. 交给 Komac 的 URL 每种安装包只保留一个（架构，再加上安装类型和 scope）。同一文件给 user / machine 两个 scope 用时，URL 只传一次。
+9. Komac 2.14 的 `update --urls` 会继承上一版的全部 installer。少传一个 URL 不会删掉对应架构，反而可能把别的架构的链接填进去，造成 DuplicateInstallerEntry；多出来的架构也不会被加进清单。因此只要要删掉已确认消失的架构，或要加上新架构，脚本会先 `komac update --dry-run --output <目录>` 生成清单，再改写其中的 installer：去掉消失的行、写上选中的 URL，并补上新架构（SHA256 用 Komac 已经算好的值，否则用 release asset 的 sha256）。然后用同一套重复项检查（相同的安装类型、架构、locale，且 scope 没有区分开）。通过后执行 `komac submit <目录> --yes`，提交的是改写后的清单，而不是再跑一遍会继承旧行的 `update`。无法安全去掉继承行时跳过，不会提交。
+10. 不需要改清单结构时，仍用 `komac update --dry-run --output <目录>` 检查重复项，通过后再 `komac update ... --submit`。有重复就跳过。全部包处理完之后，只要有一次提交失败，job 就以非 0 退出。
 
 ### 更新 workflow 需要的权限和 secret
 
@@ -93,4 +96,4 @@ python -m unittest discover -s tests -v
 
 - Python 3.11
 - `requirements.txt`（含 `ruamel.yaml`，同步时尽量保留 `packages.yaml` 的注释和缩进）
-- [Komac 2.14.0](https://github.com/russellbanks/Komac/releases/tag/v2.14.0)，由更新 workflow 安装。`update` 支持 `--version`、`--urls`、`--submit`、`--dry-run` 和 `--output`
+- [Komac 2.14.0](https://github.com/russellbanks/Komac/releases/tag/v2.14.0)，由更新 workflow 安装。`update` 支持 `--version`、`--urls`、`--submit`、`--dry-run` 和 `--output`，但不能删除已有 installer。去掉架构时改用 `submit <目录> --yes` 提交整理后的清单
