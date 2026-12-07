@@ -1,0 +1,229 @@
+name: Add package from issue
+
+on:
+  issues:
+    types: [opened, edited, labeled]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "要处理的 issue 编号"
+        required: true
+        type: string
+
+# GITHUB_TOKEN opens the pull request and comments on the issue.
+# It never pushes to the default branch. WINGET_PKGS_TOKEN, when set, is only
+# used by the script for read-only GitHub API calls.
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: add-package-${{ github.event.issue.number || inputs.issue_number }}
+  cancel-in-progress: true
+
+jobs:
+  add-package:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issues' && contains(github.event.issue.labels.*.name, 'add-package') && (github.event.action != 'labeled' || github.event.label.name == 'add-package'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Ensure add-package label exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh label create add-package --color 1D76DB --description "通过 issue 添加 packages.yaml 条目" \
+            || true
+
+      - name: Resolve issue number
+        id: issue
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_NUMBER: ${{ inputs.issue_number }}
+          EVENT_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            ISSUE="$INPUT_NUMBER"
+          else
+            ISSUE="$EVENT_NUMBER"
+          fi
+          if ! [[ "$ISSUE" =~ ^[0-9]+$ ]]; then
+            echo "issue number must be a positive integer" >&2
+            exit 1
+          fi
+          echo "number=$ISSUE" >> "$GITHUB_OUTPUT"
+
+      - name: Check issue author permission
+        id: auth
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE: ${{ steps.issue.outputs.number }}
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          AUTHOR=$(gh api "repos/${REPO}/issues/${ISSUE}" --jq .user.login)
+          author_lc=$(printf '%s' "$AUTHOR" | tr '[:upper:]' '[:lower:]')
+          owner_lc=$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')
+          if [ "$author_lc" = "$owner_lc" ]; then
+            PERMISSION="admin"
+          else
+            PERMISSION=$(gh api "repos/${REPO}/collaborators/${AUTHOR}/permission" --jq .permission 2>/dev/null || true)
+          fi
+          RESULT=$(AUTHOR="$AUTHOR" OWNER="$OWNER" PERMISSION="$PERMISSION" PYTHONPATH=scripts python -c 'import os; from add_package import author_may_add; ok = author_may_add(os.environ["AUTHOR"], os.environ["OWNER"], os.environ.get("PERMISSION", "")); print("allowed" if ok else "denied")')
+          echo "author=$AUTHOR" >> "$GITHUB_OUTPUT"
+          echo "permission=$PERMISSION" >> "$GITHUB_OUTPUT"
+          if [ "$RESULT" = "allowed" ]; then
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "allowed=false" >> "$GITHUB_OUTPUT"
+          AUTHOR="$AUTHOR" python - <<'PY'
+          import os
+          from pathlib import Path
+          author = os.environ["AUTHOR"]
+          Path("denied.md").write_text(
+              f"未添加软件包：issue 作者 `{author}` 不是仓库所有者，也没有 write / maintain / admin 权限。"
+              "为避免陌生人改配置，此请求已跳过，issue 保持打开。"
+              "请用仓库所有者或有写权限的协作者账号重新创建 issue。\n",
+              encoding="utf-8",
+          )
+          PY
+          gh issue comment "$ISSUE" --body-file denied.md
+
+      - name: Generate package entry
+        id: generate
+        if: steps.auth.outputs.allowed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WINGET_PKGS_TOKEN: ${{ secrets.WINGET_PKGS_TOKEN }}
+          ISSUE: ${{ steps.issue.outputs.number }}
+          AUTHOR: ${{ steps.auth.outputs.author }}
+          OWNER: ${{ github.repository_owner }}
+          PERMISSION: ${{ steps.auth.outputs.permission }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh issue edit "$ISSUE" --add-label add-package || true
+          gh issue view "$ISSUE" --json body --jq '.body // ""' > issue-body.md
+          python scripts/add_package.py \
+            --config config/packages.yaml \
+            --issue-body-file issue-body.md \
+            --issue-number "$ISSUE" \
+            --repository "$REPO" \
+            --author "$AUTHOR" \
+            --repository-owner "$OWNER" \
+            --author-permission "$PERMISSION" \
+            --write \
+            --result-file add-package-result.json \
+            --comment-file add-package-comment.md \
+            --pr-body-file add-package-pr.md
+
+      - name: Open pull request or comment
+        if: steps.generate.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE: ${{ steps.issue.outputs.number }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import pathlib
+          import re
+          data = json.loads(pathlib.Path("add-package-result.json").read_text(encoding="utf-8"))
+          status = data["status"]
+          print(status)
+          pathlib.Path("add-package-status.txt").write_text(status + "\n", encoding="utf-8")
+          if status != "ok":
+              raise SystemExit(0)
+          winget_id = data["winget_id"]
+          package_id = data["package_id"]
+          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+\-]*", winget_id):
+              raise SystemExit("unsafe winget id")
+          if not re.fullmatch(r"[a-z0-9][a-z0-9\-]*", package_id):
+              raise SystemExit("unsafe package id")
+          pathlib.Path("add-package-ids.env").write_text(
+              f"PKG_ID={package_id}\nWINGET_ID={winget_id}\n",
+              encoding="utf-8",
+          )
+          PY
+          STATUS=$(tr -d '[:space:]' < add-package-status.txt)
+          if [ -f add-package-comment.md ]; then
+            cat add-package-comment.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$STATUS" != "ok" ]; then
+            gh issue comment "$ISSUE" --body-file add-package-comment.md
+            exit 0
+          fi
+          # shellcheck disable=SC1091
+          . ./add-package-ids.env
+          if git diff --quiet -- config/packages.yaml; then
+            echo "脚本报告成功，但 config/packages.yaml 没有变化。本 issue 保持打开。" > add-package-comment.md
+            gh issue comment "$ISSUE" --body-file add-package-comment.md
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          BRANCH="add-package/issue-${ISSUE}"
+          git checkout -B "$BRANCH"
+          git add config/packages.yaml
+          git commit -m "Add ${PKG_ID} (${WINGET_ID}) from issue #${ISSUE}"
+          git fetch origin "$BRANCH" || true
+          if git show-ref --verify --quiet "refs/remotes/origin/${BRANCH}"; then
+            EXPECTED=$(git rev-parse "refs/remotes/origin/${BRANCH}")
+            git push --force-with-lease="refs/heads/${BRANCH}:${EXPECTED}" origin "HEAD:refs/heads/${BRANCH}"
+          else
+            git push -u origin "HEAD:${BRANCH}"
+          fi
+          TITLE="Add ${WINGET_ID} to packages.yaml"
+          EXISTING=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number')
+          if [ -n "$EXISTING" ]; then
+            gh pr edit "$EXISTING" --title "$TITLE" --body-file add-package-pr.md
+            PR_URL=$(gh pr view "$EXISTING" --json url --jq .url)
+          else
+            PR_URL=$(gh pr create --base main --title "$TITLE" --body-file add-package-pr.md)
+          fi
+          PR_URL="$PR_URL" python - <<'PY'
+          import os
+          from pathlib import Path
+          url = os.environ["PR_URL"].strip()
+          body = Path("add-package-comment.md").read_text(encoding="utf-8")
+          Path("issue-comment.md").write_text(
+              f"已打开 Pull Request：{url}\n\n{body}",
+              encoding="utf-8",
+          )
+          Path("pr-url.txt").write_text(url + "\n", encoding="utf-8")
+          PY
+          gh issue comment "$ISSUE" --body-file issue-comment.md
+          echo "Pull request: $(cat pr-url.txt)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment on unexpected failure
+        if: failure() && steps.generate.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE: ${{ steps.issue.outputs.number }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${ISSUE}" =~ ^[0-9]+$ ]]; then
+            exit 0
+          fi
+          if [ -f add-package-comment.md ]; then
+            gh issue comment "$ISSUE" --body-file add-package-comment.md
+          else
+            echo "处理 issue 时出错。本 issue 保持打开，请查看 Actions 日志。" > failed.md
+            gh issue comment "$ISSUE" --body-file failed.md
+          fi
