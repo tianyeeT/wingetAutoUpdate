@@ -9,6 +9,7 @@ and detect that collision before anything is submitted.
 
 from __future__ import annotations
 
+import os
 import re
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -550,6 +551,17 @@ def winget_package_dir(winget_id: str) -> Optional[str]:
     publisher = parts[0]
     package_name = ".".join(parts[1:])
     return f"manifests/{publisher[0].lower()}/{publisher}/{package_name}"
+
+
+def github_read_token() -> str:
+    """Token for read-only GitHub API calls.
+
+    ``WINGET_PKGS_TOKEN`` is a classic PAT used to read ``microsoft/winget-pkgs``
+    (and other public GitHub APIs) when it is set, so those calls are not
+    limited to the Actions ``GITHUB_TOKEN`` rate limit. Otherwise
+    ``GITHUB_TOKEN`` is used. Installer URL checks must not send either token.
+    """
+    return os.environ.get("WINGET_PKGS_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
 
 
 def url_resolves(
