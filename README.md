@@ -147,7 +147,7 @@ flowchart TD
 
 ## 更新 workflow
 
-`.github/workflows/winget-update.yml` 大约每天跑 12 次，也可以手动触发。它对每个包：
+`.github/workflows/winget-update.yml` 的 cron 大约每天排 12 次，也可以手动触发。实际开始时间取决于 GitHub 的调度，定时任务经常被推迟，一天往往只跑两三次，而且可能晚几个小时。它对每个包：
 
 1. 读取上游最新版本，并按数字顺序（不是字符串顺序）读取 winget-pkgs 里的最新版本目录。`1.10.0` 比 `1.9.0` 新。
 2. 如果这份版本的目录已经在 winget-pkgs 里，或者同一包和版本已经有 open、merged，或并非因 Stale 关闭的 closed PR，就跳过并记下 PR 链接。因 Stale 关闭且没有合并的 PR（评论里有 `Close with reason: Stale`，或标签名含 Stale）允许重新提交。Komac 2.17.2 在 CI 里遇到任何已有 PR 都会直接退出 0，不开新 PR，也不打印旧版的 “There is already” 行。脚本只在确认是 Stale 关闭时，给 `komac update --submit` 加上 `--skip-pr-check`。`komac submit` 不检查已有 PR。Komac 退出 0 并写明已有 PR、又没有新建时，仍算跳过。退出 0 却既没有新建、也没有说明已有 PR，算提交失败，避免静默跳过。
@@ -162,7 +162,7 @@ flowchart TD
 
 ### 更新 workflow 需要的权限和 secret
 
-job 权限：`contents: read`、`pull-requests: write`、`issues: write`（Komac 用 token 向 winget-pkgs 开 PR，这里的权限给 Actions 自己的 checkout 用）。
+job 权限只有 `contents: read`。`GITHUB_TOKEN` 用来 checkout，并读取 GitHub release 和公开的 winget-pkgs。向 winget-pkgs 开 PR 用的是 `WINGET_PKGS_TOKEN`，不是这个 job 的 token。写入 job summary 不需要额外权限。
 
 | Secret | 用途 |
 | --- | --- |
@@ -245,6 +245,12 @@ python scripts/add_package.py --config config/packages.yaml --github-repo https:
 ```
 
 确认之后再加 `--write`。`--write` 也只改工作区里的 yaml，不会提交。
+
+## 由 Actions 打开的 Pull Request 上的测试
+
+每周同步和「通过 issue 添加软件包」都用 `GITHUB_TOKEN` 推送分支并打开 Pull Request，作者是 `github-actions[bot]`。从 2026-06-11 起，这种 PR 触发的 `pull_request` workflow（本仓库是 Tests）会停在需要批准的状态，合并框显示 “workflow awaiting approval”。有写权限的人要点 **Approve workflows to run**，测试才会跑。
+
+这是 GitHub 对 `GITHUB_TOKEN` 创建或更新 PR（opened、synchronize、reopened）的限制，用来避免 workflow 递归运行。仓库设置里没有开关可以关掉它，和 “Approval for running fork pull request workflows” 不是同一项。`push` 事件也不会因此再跑一遍 Tests。用个人访问令牌或 GitHub App 令牌代替 `GITHUB_TOKEN` 可以让测试自动开始，本仓库不增加这类密钥。
 
 ## 测试
 

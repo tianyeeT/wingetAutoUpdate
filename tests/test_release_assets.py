@@ -443,6 +443,49 @@ Installers:
         self.assertFalse(self.checker._manifest_plans["slade"]["rewrite"])
         self.assertFalse(any("releases" in url for url in calls))
 
+    def test_wslmanager_uses_config_when_manifest_version_is_not_in_the_url(self):
+        package = next(
+            item
+            for item in self.checker.config["packages"]
+            if item["id"] == "wsl2-distro-manager"
+        )
+        manifest = """
+PackageVersion: 2.8.1.0
+InstallerLocale: en-US
+InstallerType: inno
+Scope: machine
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/bostrot/wslmanager/releases/download/v2.8.1/wsl2-distro-manager-v2.8.1-setup.exe
+- Architecture: arm64
+  InstallerUrl: https://github.com/bostrot/wslmanager/releases/download/v2.8.1/wsl2-distro-manager-v2.8.1-arm64-setup.exe
+"""
+        calls = []
+
+        def fake_get(url, **kwargs):
+            calls.append(url)
+            if "releases" in url:
+                raise AssertionError(url)
+            return _response(200, text=manifest)
+
+        self.checker._get = fake_get
+        self.checker._latest_dir_by_id[package["winget-id"]] = "2.8.1.0"
+        with mock.patch.object(check_updates, "url_resolves", return_value=True):
+            chosen = self.checker._resolve_update_installers(package, "2.8.1.0", "2.9.0")
+        self.assertIsNotNone(chosen)
+        by_arch = {item["architecture"]: item["url"] for item in chosen}
+        self.assertEqual(
+            by_arch["x64"],
+            "https://github.com/bostrot/wslmanager/releases/download/v2.9.0/"
+            "wsl2-distro-manager-v2.9.0-setup.exe",
+        )
+        self.assertEqual(
+            by_arch["arm64"],
+            "https://github.com/bostrot/wslmanager/releases/download/v2.9.0/"
+            "wsl2-distro-manager-v2.9.0-arm64-setup.exe",
+        )
+        self.assertFalse(any("releases" in url for url in calls))
+
     def test_slade_x86_is_dropped_only_after_the_release_is_checked(self):
         package = self._package(
             "slade",

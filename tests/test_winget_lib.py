@@ -7,6 +7,8 @@ import sys
 import unittest
 from pathlib import Path
 
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from check_updates import VersionChecker  # noqa: E402
@@ -14,6 +16,7 @@ from winget_lib import (  # noqa: E402
     build_komac_update_command,
     compare_versions,
     duplicates_in_manifest_text,
+    expand_config_installers,
     expand_url,
     find_duplicate_reason,
     parse_installer_manifest,
@@ -346,6 +349,60 @@ class PlanSyncTests(unittest.TestCase):
         self.assertEqual(plan["relabels"], [])
         self.assertTrue(any("not a literal token" in item for item in plan["skipped"]))
 
+    def test_wslmanager_config_matches_current_release(self):
+        text = (ROOT / "config" / "packages.yaml").read_text(encoding="utf-8")
+        package = next(
+            item
+            for item in yaml.safe_load(text)["packages"]
+            if item["id"] == "wsl2-distro-manager"
+        )
+        source = package["version-source"]
+        self.assertEqual(source["owner"], "bostrot")
+        self.assertEqual(source["repo"], "wslmanager")
+        self.assertEqual(compare_versions("2.8.1", "2.8.1.0"), 0)
+        expanded = expand_config_installers(package["installers"], "2.8.1")
+        by_arch = {item["architecture"]: item for item in expanded}
+        self.assertEqual(
+            by_arch["x64"]["url"],
+            "https://github.com/bostrot/wslmanager/releases/download/v2.8.1/"
+            "wsl2-distro-manager-v2.8.1-setup.exe",
+        )
+        self.assertEqual(
+            by_arch["arm64"]["url"],
+            "https://github.com/bostrot/wslmanager/releases/download/v2.8.1/"
+            "wsl2-distro-manager-v2.8.1-arm64-setup.exe",
+        )
+        self.assertEqual(by_arch["x64"]["installer_type"], "inno")
+        self.assertEqual(by_arch["arm64"]["installer_type"], "inno")
+        manifest = [
+            {
+                "architecture": "x64",
+                "installer_type": "inno",
+                "url": by_arch["x64"]["url"],
+            },
+            {
+                "architecture": "arm64",
+                "installer_type": "inno",
+                "url": by_arch["arm64"]["url"],
+            },
+        ]
+        # PackageVersion 2.8.1.0 is not the 2.8.1 token in the URL, so sync
+        # still cannot template these rows. A correct config is left as-is.
+        plan = plan_installer_updates(package["installers"], manifest, "2.8.1.0")
+        self.assertEqual(plan["adds"], [])
+        self.assertEqual(plan["relabels"], [])
+        self.assertEqual(plan["notes"], [])
+        self.assertTrue(any("not a literal token" in item for item in plan["skipped"]))
+        self.assertIsNone(substitute_version(by_arch["x64"]["url"], "2.8.1.0", "2.9.0"))
+        next_version = expand_config_installers(package["installers"], "2.9.0")
+        self.assertEqual(previous_coverage_gaps(manifest, next_version), [])
+        self.assertTrue(
+            next_version[0]["url"].endswith("wsl2-distro-manager-v2.9.0-setup.exe")
+        )
+        self.assertTrue(
+            next_version[1]["url"].endswith("wsl2-distro-manager-v2.9.0-arm64-setup.exe")
+        )
+
     def test_same_url_gains_the_other_architecture(self):
         config = [
             {
@@ -473,6 +530,29 @@ class UrlResolveTests(unittest.TestCase):
             return Response(404)
 
         self.assertFalse(url_resolves("https://example/missing", http_get=http_get))
+
+
+class WorkflowFileTests(unittest.TestCase):
+    def test_actions_run_on_node24_majors(self):
+        for path in (ROOT / ".github" / "workflows").glob("*.yml"):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("actions/checkout@v4", text, path.name)
+            self.assertNotIn("actions/setup-python@v5", text, path.name)
+            if "actions/checkout@" in text:
+                self.assertIn("actions/checkout@v7", text, path.name)
+            if "actions/setup-python@" in text:
+                self.assertIn("actions/setup-python@v7", text, path.name)
+
+    def test_update_workflow_only_reads(self):
+        text = (ROOT / ".github" / "workflows" / "winget-update.yml").read_text(encoding="utf-8")
+        self.assertIn("contents: read", text)
+        self.assertNotIn("pull-requests:", text)
+        self.assertNotIn("issues:", text)
+        self.assertNotIn("KOMAC_VERSION", text)
+        self.assertIn("komac_2.17.2-1_amd64.deb", text)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("GitHub 的调度", readme)
+        self.assertIn("Approve workflows to run", readme)
 
 
 if __name__ == "__main__":
