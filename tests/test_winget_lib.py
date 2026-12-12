@@ -417,7 +417,19 @@ class KomacCommandTests(unittest.TestCase):
         )
         self.assertIn("--submit", command)
         self.assertNotIn("--dry-run", command)
+        self.assertNotIn("--skip-pr-check", command)
         self.assertEqual(command[0:4], ["komac", "update", "Casey.Just", "--version"])
+
+    def test_skip_pr_check_is_opt_in(self):
+        command = build_komac_update_command(
+            "nrittsti.NTag",
+            "1.2.17",
+            ["https://example/ntag.zip"],
+            submit=True,
+            skip_pr_check=True,
+        )
+        self.assertEqual(command[-1], "--skip-pr-check")
+        self.assertIn("--submit", command)
 
 
 class PullRequestMatchTests(unittest.TestCase):

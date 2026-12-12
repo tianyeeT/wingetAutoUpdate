@@ -38,7 +38,7 @@ jobs:
           # VERSION_NO_V="${KOMAC_VERSION#v}"
           
           # 下载 deb 包
-          curl -Lo komac.deb "https://github.com/russellbanks/Komac/releases/download/v2.14.0/komac_2.14.0-1_amd64.deb"
+          curl -Lo komac.deb "https://github.com/russellbanks/Komac/releases/download/v2.17.2/komac_2.17.2-1_amd64.deb"
           
           # 安装
           sudo dpkg -i komac.deb

@@ -1,13 +1,10 @@
 """Shared helpers for winget version checks, URL templates, and installer identity.
 
-Komac 2.14 copies every installer row from the previous winget manifest and
-fills each row from the URLs it was given. Passing fewer URLs than rows makes
-several architectures share one URL, which winget rejects as
-DuplicateInstallerEntry. Omitting a URL does not remove the old row, and an
-extra URL for a new architecture is not added. These helpers build one URL per
-distinct installer, choose Windows assets from a GitHub release when templates
-miss, and rebuild a dry-run installer manifest so dropped rows are actually
-gone before ``komac submit``.
+These helpers build one URL per distinct installer, choose Windows assets from
+a GitHub release when templates miss, and rebuild a dry-run installer manifest
+so added or removed rows are what ``komac submit`` sends. Komac 2.17.2 is the
+pinned release. In CI it exits 0 without opening a pull request when one
+already exists; ``--skip-pr-check`` is reserved for a stale close.
 """
 
 from __future__ import annotations
@@ -809,7 +806,20 @@ def match_release_assets(
             continue
         typed = [asset_index for asset_index in candidates if windows[asset_index]["file_type"] == preferred]
         if len(candidates) > 1:
-            if len(typed) == 1:
+            # A configured filename picks one asset when several share an architecture.
+            # GEDKeeper 3.12+ publishes win64.exe next to portable/cli/terminal zips;
+            # the previous manifest's zip name is gone, so the config URL is the match.
+            config_hits = [
+                asset_index
+                for asset_index in candidates
+                if any(
+                    _name_matches_asset(windows[asset_index], str(config.get("url") or ""))
+                    for config in config_installers
+                )
+            ]
+            if len(config_hits) == 1:
+                assigned[index] = config_hits[0]
+            elif len(typed) == 1:
                 assigned[index] = typed[0]
             else:
                 names = ", ".join(windows[asset_index]["name"] for asset_index in candidates)
@@ -1172,12 +1182,19 @@ def build_komac_update_command(
     submit: bool = False,
     dry_run: bool = False,
     output: Optional[str] = None,
+    skip_pr_check: bool = False,
 ) -> List[str]:
-    """Build a Komac 2.14 ``update`` command.
+    """Build a Komac 2.17 ``update`` command.
 
     ``--dry-run`` prints the generated manifests and does not open a pull
     request. ``--output`` writes them to a directory first, which is how the
     updater checks for duplicate installer entries before ``--submit``.
+
+    ``--skip-pr-check`` is only for a version whose earlier pull request was
+    closed as stale. Komac 2.17.2 in CI otherwise exits 0 without creating a
+    pull request whenever any pull request for that version already exists,
+    including one closed without merge. ``komac submit`` does not check
+    existing pull requests and does not accept this flag.
     """
     distinct: List[str] = []
     for url in urls:
@@ -1193,15 +1210,18 @@ def build_komac_update_command(
         command.append("--dry-run")
     if submit:
         command.append("--submit")
+    if skip_pr_check:
+        command.append("--skip-pr-check")
     return command
 
 
 def build_komac_submit_command(manifest_dir: str) -> List[str]:
     """Submit manifests Komac already wrote, without inheriting installer rows.
 
-    ``komac update`` always starts from the previous installer list. ``submit``
-    sends the YAML files in ``manifest_dir`` as they are. ``--yes`` skips the
-    interactive prompt (Komac 2.14 aliases it as ``--submit``).
+    ``komac update`` starts from the previous manifest. ``submit`` sends the
+    YAML files in ``manifest_dir`` as they are and does not consult existing
+    pull requests. ``--yes`` skips the interactive prompt (Komac aliases it as
+    ``--submit``).
     """
     return ["komac", "submit", manifest_dir, "--yes"]
 
@@ -1297,25 +1317,38 @@ def matching_pull_requests(
 
 
 _PR_URL_PATTERN = re.compile(r"https://github\.com/microsoft/winget-pkgs/pull/\d+")
+_PR_NUMBER_PATTERN = re.compile(r"microsoft/winget-pkgs#(\d+)")
 
 
 def extract_winget_pull_request_urls(text: str) -> List[str]:
-    """Pull request URLs mentioned in Komac output, in order, without duplicates."""
+    """Pull request URLs mentioned in Komac output, in order, without duplicates.
+
+    Komac 2.17.2 prints ``microsoft/winget-pkgs#123`` (sometimes as a terminal
+    hyperlink) instead of only a full ``https://`` pull request URL.
+    """
     found: List[str] = []
-    for match in _PR_URL_PATTERN.findall(text or ""):
+    source = text or ""
+    for match in _PR_URL_PATTERN.findall(source):
         if match not in found:
             found.append(match)
+    for number in _PR_NUMBER_PATTERN.findall(source):
+        url = f"https://github.com/microsoft/winget-pkgs/pull/{number}"
+        if url not in found:
+            found.append(url)
     return found
 
 
 def komac_declined_existing_pr(text: str) -> bool:
     """True when Komac exited without opening a PR because one already exists.
 
-    Komac 2.14 prints ``There is already a closed pull request ...`` and exits 0
-    in CI when a closed, open, or merged pull request covers the same version.
+    Komac prints ``There is already a closed pull request ...`` when it declines
+    an existing pull request. Komac 2.17.2 only prints that line outside CI; in
+    CI it returns before the message. Callers that already decided a closed
+    pull request was stale pass ``--skip-pr-check`` so this decline does not
+    happen on the resubmit path.
     """
     lowered = (text or "").lower()
-    if "pull request" not in lowered:
+    if "pull request" not in lowered and "pull-request" not in lowered:
         return False
     if "there is already" in lowered:
         return True
@@ -1324,18 +1357,254 @@ def komac_declined_existing_pr(text: str) -> bool:
     return False
 
 
-def classify_komac_submit_output(returncode: int, stdout: str, stderr: str) -> str:
-    """Classify a ``komac update --submit`` result.
+def komac_created_pull_request(text: str) -> bool:
+    """True when Komac's output says a pull request was created.
 
-    ``created`` means Komac reported a new pull request.
+    Komac 2.14 says ``created a pull request``. Komac 2.17.2 says
+    ``Successfully created microsoft/winget-pkgs#123`` (the URL may be a
+    terminal hyperlink rather than a plain ``https://`` link).
+    """
+    lowered = (text or "").lower()
+    if "created a" in lowered:
+        return True
+    if "successfully created" in lowered:
+        return True
+    return False
+
+
+def classify_komac_submit_output(returncode: int, stdout: str, stderr: str) -> str:
+    """Classify a ``komac update --submit`` or ``komac submit`` result.
+
+    ``created`` means Komac reported a new pull request. That wins even when
+    the output also mentions an older closed pull request, which is what a
+    stale resubmission looks like.
     ``skipped`` means it declined because a pull request already exists.
-    ``failed`` means a non-zero exit or an unexpected successful exit with no PR.
+    ``failed`` means a non-zero exit, or an exit 0 that neither created a pull
+    request nor explained that one already exists. Komac 2.17.2's silent CI
+    decline is the second case, so it is a failure instead of a hidden skip.
     """
     if returncode != 0:
         return "failed"
     combined = f"{stdout or ''}\n{stderr or ''}"
-    if "created a" in combined:
+    if komac_created_pull_request(combined):
         return "created"
     if komac_declined_existing_pr(combined):
         return "skipped"
     return "failed"
+
+
+_STALE_CLOSE_TEXT = re.compile(
+    r"close(?:d|ing)?\s+with\s+reason\s*:\s*stale\b"
+    r"|clos(?:e|ed|ing)\s+as\s+stale\b"
+    r"|automatically closed\b[\s\S]{0,240}\bstale\b"
+    r"|\bstale\b[\s\S]{0,120}\bautomatically closed\b",
+    re.IGNORECASE,
+)
+_STALE_LABEL = re.compile(r"(?i)(?:^|[^a-z0-9])stale(?:[^a-z0-9]|$)")
+# URL-Validation-Error, Manifest-Validation-Error, and Validation-Executable-Error.
+_VALIDATION_ERROR_LABEL = re.compile(
+    r"(?i)(?:^|[^a-z0-9])validation(?:-[a-z0-9]+)*-error(?:[^a-z0-9]|$)"
+)
+_SEARCH_QUERY_LIMIT = 256
+
+
+def label_names(pull_request: Dict[str, Any]) -> List[str]:
+    """Label names from a GitHub issue or pull request search hit."""
+    names: List[str] = []
+    for label in pull_request.get("labels") or []:
+        if isinstance(label, str):
+            name = label
+        elif isinstance(label, dict):
+            name = str(label.get("name") or "")
+        else:
+            name = ""
+        if name:
+            names.append(name)
+    return names
+
+
+def is_stale_label(name: str) -> bool:
+    return bool(_STALE_LABEL.search(name or ""))
+
+
+def is_validation_error_label(name: str) -> bool:
+    """True for ``URL-Validation-Error`` and any other ``*Validation-Error*`` label."""
+    return bool(_VALIDATION_ERROR_LABEL.search(name or ""))
+
+
+def validation_error_labels(pull_request: Dict[str, Any]) -> List[str]:
+    found: List[str] = []
+    for name in label_names(pull_request):
+        if is_validation_error_label(name) and name not in found:
+            found.append(name)
+    return found
+
+
+def closed_as_stale(
+    pull_request: Dict[str, Any], comments: Optional[Sequence[str]] = None
+) -> bool:
+    """True when a closed, unmerged pull request was closed as stale.
+
+    A label whose name contains ``stale`` counts. Otherwise a comment or the
+    body must say the pull request was closed as stale, for example
+    ``Close with reason: Stale``. An empty comment list is not stale.
+    ``comments is None`` means the comments were not loaded; only labels and
+    the body are checked.
+    """
+    if any(is_stale_label(name) for name in label_names(pull_request)):
+        return True
+    texts: List[str] = [str(pull_request.get("body") or "")]
+    if comments:
+        texts.extend(str(comment or "") for comment in comments)
+    return any(_STALE_CLOSE_TEXT.search(text) for text in texts)
+
+
+def validation_search_queries(owner: str, winget_ids: Sequence[str]) -> List[str]:
+    """Few GitHub search queries for open winget-pkgs pull requests.
+
+    One query is the repository owner's open pull requests. The rest quote
+    tracked package ids, grouped so each query stays within GitHub's 256
+    character search limit. Parentheses keep ``OR`` from escaping the
+    ``repo:`` qualifier.
+    """
+    queries: List[str] = []
+    login = (owner or "").strip()
+    if login:
+        queries.append(f"repo:microsoft/winget-pkgs is:pr is:open author:{login}")
+    prefix = "repo:microsoft/winget-pkgs is:pr is:open ("
+    suffix = ")"
+    budget = _SEARCH_QUERY_LIMIT - len(prefix) - len(suffix)
+    group: List[str] = []
+    group_len = 0
+    seen = set()
+    for winget_id in winget_ids:
+        identifier = (winget_id or "").strip()
+        if not identifier or identifier in seen:
+            continue
+        seen.add(identifier)
+        part = f'"{identifier}"'
+        extra = len(part) if not group else len(" OR ") + len(part)
+        if group and group_len + extra > budget:
+            queries.append(prefix + " OR ".join(group) + suffix)
+            group = [part]
+            group_len = len(part)
+        else:
+            group.append(part)
+            group_len += extra
+    if group:
+        queries.append(prefix + " OR ".join(group) + suffix)
+    return queries
+
+
+def select_validation_error_pull_requests(
+    items: Optional[Sequence[Dict[str, Any]]],
+    *,
+    owner: str,
+    winget_ids: Sequence[str],
+) -> List[Dict[str, Any]]:
+    """Open pull requests with a validation-error label that we should notice.
+
+    A pull request qualifies when its author is the repository owner (the
+    account that opens winget-pkgs pull requests) or its title names a tracked
+    package. Other labels, including ``Validation-Guide`` alone, are ignored.
+    """
+    owner_login = (owner or "").strip().lower()
+    tracked = [identifier.strip() for identifier in winget_ids if identifier and identifier.strip()]
+    selected: List[Dict[str, Any]] = []
+    seen = set()
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        labels = validation_error_labels(item)
+        if not labels:
+            continue
+        number = item.get("number")
+        if number in seen:
+            continue
+        author = str((item.get("user") or {}).get("login") or "")
+        title = str(item.get("title") or "")
+        by_owner = bool(owner_login) and author.lower() == owner_login
+        tracked_hit = any(identifier in title for identifier in tracked)
+        if not by_owner and not tracked_hit:
+            continue
+        seen.add(number)
+        selected.append(
+            {
+                "number": number,
+                "title": title,
+                "url": pull_request_url(item),
+                "author": author,
+                "labels": labels,
+            }
+        )
+    return selected
+
+
+def _summary_text(value: str) -> str:
+    return " ".join((value or "").split())
+
+
+def render_step_summary(
+    outcomes: Sequence[Dict[str, Any]],
+    validation_pull_requests: Sequence[Dict[str, Any]],
+    validation_error: str = "",
+) -> str:
+    """Markdown for ``GITHUB_STEP_SUMMARY``.
+
+    Actionable skips (package not found, tag filter, dry-run, and similar)
+    are listed under Needs attention. Other skips stay in their own section.
+    """
+    submitted = [item for item in outcomes if item.get("status") == "submitted"]
+    failed = [item for item in outcomes if item.get("status") == "failed"]
+    attention = [
+        item
+        for item in outcomes
+        if item.get("status") == "skipped" and item.get("actionable")
+    ]
+    skipped = [
+        item
+        for item in outcomes
+        if item.get("status") == "skipped" and not item.get("actionable")
+    ]
+
+    def bullets(items: Sequence[Dict[str, Any]], *, emphasize: bool) -> List[str]:
+        if not items:
+            return ["None."]
+        lines: List[str] = []
+        for item in items:
+            name = item.get("id") or item.get("winget_id") or "?"
+            winget_id = item.get("winget_id") or ""
+            identity = f"**{name}**"
+            if winget_id and winget_id != name:
+                identity += f" (`{winget_id}`)"
+            version = item.get("version") or ""
+            if version:
+                identity += f" {version}"
+            reason = _summary_text(str(item.get("reason") or ""))
+            url = str(item.get("url") or "")
+            detail = reason
+            if url:
+                detail = f"{detail} — {url}" if detail else url
+            if emphasize and detail:
+                detail = f"**{detail}**"
+            lines.append(f"- {identity}" + (f" — {detail}" if detail else ""))
+        return lines
+
+    parts = ["## Winget update summary", "", "### Submitted updates", *bullets(submitted, emphasize=False)]
+    parts.extend(["", "### Needs attention", *bullets(attention, emphasize=True)])
+    parts.extend(["", "### Skipped", *bullets(skipped, emphasize=False)])
+    parts.extend(["", "### Failed", *bullets(failed, emphasize=True)])
+    parts.extend(["", "### Open pull requests with validation errors"])
+    if validation_error:
+        parts.append(f"Validation-error check could not be completed: {_summary_text(validation_error)}")
+    if not validation_pull_requests:
+        parts.append("None." if not validation_error else "No flagged pull requests were retrieved.")
+    else:
+        for pull_request in validation_pull_requests:
+            labels = ", ".join(f"`{label}`" for label in pull_request.get("labels") or [])
+            number = pull_request.get("number")
+            title = _summary_text(str(pull_request.get("title") or f"#{number}"))
+            url = pull_request.get("url") or ""
+            link = f"[{title} #{number}]({url})" if url else f"{title} #{number}"
+            parts.append(f"- {link} — {labels}")
+    return "\n".join(parts) + "\n"
