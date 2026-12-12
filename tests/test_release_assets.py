@@ -260,6 +260,45 @@ class ReleaseMatchTests(unittest.TestCase):
         self.assertIn("Alpha_setup.exe", reason)
         self.assertIn("Beta_setup.exe", reason)
 
+    def test_config_filename_picks_one_asset_when_the_architecture_is_ambiguous(self):
+        previous = [
+            {
+                "architecture": "x64",
+                "installer_type": "zip",
+                "url": "https://github.com/Serg-Norseman/GEDKeeper/releases/download/v3.11.0/gedkeeper_3.11.0_win64.zip",
+            }
+        ]
+        config = [
+            {
+                "architecture": "x64",
+                "installer_type": "nullsoft",
+                "url": "https://github.com/Serg-Norseman/GEDKeeper/releases/download/v3.15.0/gedkeeper_3.15.0_win64.exe",
+            }
+        ]
+        assets = [
+            _asset(
+                "gedkeeper_3.15.0_win64.exe",
+                "https://github.com/Serg-Norseman/GEDKeeper/releases/download/v3.15.0/gedkeeper_3.15.0_win64.exe",
+                X64_SHA,
+            ),
+            _asset(
+                "gedkeeper_3.15.0_win64_portable.zip",
+                "https://github.com/Serg-Norseman/GEDKeeper/releases/download/v3.15.0/gedkeeper_3.15.0_win64_portable.zip",
+            ),
+            _asset(
+                "gedkeeper_3.15.0_win64_cli.zip",
+                "https://github.com/Serg-Norseman/GEDKeeper/releases/download/v3.15.0/gedkeeper_3.15.0_win64_cli.zip",
+            ),
+            _asset("gedkeeper_3.15.0.dmg", "https://example/gedkeeper_3.15.0.dmg"),
+        ]
+        matched = match_release_assets(
+            assets, previous, config, old_version="3.11.0", new_version="3.15.0"
+        )
+        self.assertEqual(matched["ambiguous"], [])
+        self.assertEqual(len(matched["installers"]), 1)
+        self.assertTrue(matched["installers"][0]["url"].endswith("gedkeeper_3.15.0_win64.exe"))
+        self.assertEqual(matched["installers"][0]["architecture"], "x64")
+
 
 class ManifestRewriteTests(unittest.TestCase):
     def test_dropped_architecture_is_removed_from_komac_output(self):
@@ -735,6 +774,7 @@ ManifestVersion: 1.10.0
         self.checker._resolve_update_installers = resolve
         self.checker._dry_run_duplicate_reason = lambda *args, **kwargs: None
         self.checker._execute_komac_update = lambda package_id, command: "failed"
+        self.checker._collect_validation_errors = lambda: None
         self.assertEqual(self.checker.run_checks(), 1)
         self.assertEqual(self.checker.submission_failures, ["just"])
 
@@ -771,6 +811,7 @@ ManifestVersion: 1.10.0
         self.checker._execute_komac_update = lambda package_id, command: (_ for _ in ()).throw(
             AssertionError("submit should not run")
         )
+        self.checker._collect_validation_errors = lambda: None
         self.assertEqual(self.checker.run_checks(), 0)
         self.assertEqual(self.checker.submission_failures, [])
 

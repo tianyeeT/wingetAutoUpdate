@@ -72,10 +72,23 @@ class ClassifyKomacOutputTests(unittest.TestCase):
             "failed",
         )
 
+    def test_komac_217_success_line_is_created(self):
+        text = "Successfully created microsoft/winget-pkgs#414987\n"
+        self.assertEqual(classify_komac_submit_output(0, text, ""), "created")
+
+    def test_stale_resubmit_output_that_also_mentions_the_old_pr_is_created(self):
+        text = (
+            "There is already a closed pull request for nrittsti.NTag 1.2.17\n"
+            "https://github.com/microsoft/winget-pkgs/pull/414986\n"
+            "Successfully created microsoft/winget-pkgs#500001\n"
+        )
+        self.assertEqual(classify_komac_submit_output(0, text, ""), "created")
+
 
 class ExistingPullRequestSearchTests(unittest.TestCase):
     def setUp(self):
         self.checker = VersionChecker(CONFIG)
+        self.checker._pull_request_comment_bodies = lambda number: []
 
     def _search(self, responses):
         def search(query):
@@ -144,6 +157,95 @@ class ExistingPullRequestSearchTests(unittest.TestCase):
         self._search({"is:open": [], "is:closed": [other]})
         self.assertFalse(self.checker._has_existing_pr("Fluxzy.Fluxzy", "1.39.52.38106"))
 
+    def test_stale_close_comment_allows_resubmission(self):
+        closed = _pr(
+            414986,
+            "New version: nrittsti.NTag version 1.2.17",
+            "closed",
+            "https://github.com/microsoft/winget-pkgs/pull/414986",
+        )
+        self._search({"is:open": [], "is:closed": [closed]})
+        self.checker._pull_request_comment_bodies = lambda number: ["Close with reason: Stale;"]
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            found = self.checker._has_existing_pr("nrittsti.NTag", "1.2.17")
+        self.assertFalse(found)
+        self.assertIn(("nrittsti.NTag", "1.2.17"), self.checker._skip_pr_check_keys)
+        self.assertIn("stale", buffer.getvalue().lower())
+        self.assertIn("https://github.com/microsoft/winget-pkgs/pull/414986", buffer.getvalue())
+
+    def test_stale_label_allows_resubmission_without_reading_comments(self):
+        closed = _pr(
+            12,
+            "New version: nrittsti.NTag version 1.2.17",
+            "closed",
+            "https://github.com/microsoft/winget-pkgs/pull/12",
+        )
+        closed["labels"] = [{"name": "Stale"}]
+        self._search({"is:open": [], "is:closed": [closed]})
+        called = []
+        self.checker._pull_request_comment_bodies = lambda number: called.append(number) or []
+        found = self.checker._has_existing_pr("nrittsti.NTag", "1.2.17")
+        self.assertFalse(found)
+        self.assertEqual(called, [])
+        self.assertIn(("nrittsti.NTag", "1.2.17"), self.checker._skip_pr_check_keys)
+
+    def test_non_stale_close_still_skips(self):
+        closed = _pr(
+            13,
+            "New version: nrittsti.NTag version 1.2.17",
+            "closed",
+            "https://github.com/microsoft/winget-pkgs/pull/13",
+        )
+        self._search({"is:open": [], "is:closed": [closed]})
+        self.checker._pull_request_comment_bodies = lambda number: ["Close with reason: Duplicate;"]
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            found = self.checker._has_existing_pr("nrittsti.NTag", "1.2.17")
+        self.assertTrue(found)
+        self.assertNotIn(("nrittsti.NTag", "1.2.17"), self.checker._skip_pr_check_keys)
+        self.assertIn("not closed as stale", self.checker._pr_block_reason)
+        self.assertIn("https://github.com/microsoft/winget-pkgs/pull/13", buffer.getvalue())
+
+    def test_unknown_close_reason_still_skips(self):
+        closed = _pr(
+            14,
+            "New version: nrittsti.NTag version 1.2.17",
+            "closed",
+            "https://github.com/microsoft/winget-pkgs/pull/14",
+        )
+        self._search({"is:open": [], "is:closed": [closed]})
+        self.checker._pull_request_comment_bodies = lambda number: None
+        found = self.checker._has_existing_pr("nrittsti.NTag", "1.2.17")
+        self.assertTrue(found)
+        self.assertTrue(self.checker._pr_block_actionable)
+        self.assertIn("could not be checked", self.checker._pr_block_reason)
+
+    def test_rejected_close_blocks_even_when_another_pr_is_stale(self):
+        stale = _pr(
+            15,
+            "New version: nrittsti.NTag version 1.2.17",
+            "closed",
+            "https://github.com/microsoft/winget-pkgs/pull/15",
+        )
+        rejected = _pr(
+            16,
+            "New version: nrittsti.NTag version 1.2.17",
+            "closed",
+            "https://github.com/microsoft/winget-pkgs/pull/16",
+        )
+        self._search({"is:open": [], "is:closed": [stale, rejected]})
+
+        def comments(number):
+            if number == 15:
+                return ["Close with reason: Stale;"]
+            return ["Close with reason: Manifest validation failed;"]
+
+        self.checker._pull_request_comment_bodies = comments
+        found = self.checker._has_existing_pr("nrittsti.NTag", "1.2.17")
+        self.assertTrue(found)
+        self.assertNotIn(("nrittsti.NTag", "1.2.17"), self.checker._skip_pr_check_keys)
+
 
 class SubmitResultTests(unittest.TestCase):
     def setUp(self):
@@ -182,6 +284,36 @@ class SubmitResultTests(unittest.TestCase):
         ok = self._run_submit(0, "Latest version of Fluxzy.Fluxzy: 1.39.48.18975\n")
         self.assertFalse(ok)
         self.assertEqual(self.checker.submission_failures, ["fluxzy-cli"])
+
+    def test_stale_resubmit_passes_skip_pr_check(self):
+        self.checker._skip_pr_check_keys.add(("Fluxzy.Fluxzy", "1.39.52.38106"))
+        seen = []
+
+        class Result:
+            returncode = 0
+            stdout = (
+                "There is already a closed pull request for Fluxzy.Fluxzy 1.39.52.38106\n"
+                "https://github.com/microsoft/winget-pkgs/pull/464373\n"
+                "Successfully created microsoft/winget-pkgs#77\n"
+            )
+            stderr = ""
+
+        def fake_run(command, **kwargs):
+            seen.append(list(command))
+            return Result()
+
+        with patch.object(self.checker, "_dry_run_duplicate_reason", return_value=None):
+            with patch("check_updates.subprocess.run", side_effect=fake_run):
+                ok = self.checker._submit_update(PACKAGE, "1.39.52.38106", INSTALLERS)
+        self.assertTrue(ok)
+        self.assertIn("--skip-pr-check", seen[0])
+        self.assertIn("--submit", seen[0])
+        self.assertEqual(self.checker.outcomes[0]["status"], "submitted")
+        self.assertEqual(
+            self.checker.outcomes[0]["url"],
+            "https://github.com/microsoft/winget-pkgs/pull/77",
+        )
+        self.assertEqual(self.checker.submission_failures, [])
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ from winget_lib import (
     build_komac_update_command,
     cleaned_manifest_problems,
     classify_komac_submit_output,
+    closed_as_stale,
     compare_versions,
     expand_config_installers,
     extract_winget_pull_request_urls,
@@ -32,10 +33,13 @@ from winget_lib import (
     pull_request_state_label,
     pull_request_url,
     rebuild_installer_manifest,
+    render_step_summary,
     select_latest_version,
+    select_validation_error_pull_requests,
     substitute_version,
     unique_urls,
     url_resolves,
+    validation_search_queries,
     winget_package_dir,
 )
 
@@ -53,9 +57,19 @@ class VersionChecker:
         self._version_dirs_by_id: Dict[str, List[str]] = {}
         self._latest_dir_by_id: Dict[str, str] = {}
         self.submission_failures: List[str] = []
+        self.outcomes: List[Dict[str, Any]] = []
+        self.validation_pull_requests: List[Dict[str, Any]] = []
+        self.validation_error = ""
         # Per-package release matching result used when Komac must not inherit rows.
         self._manifest_plans: Dict[str, Dict[str, Any]] = {}
         self._release_reported = False
+        self._version_note = ""
+        self._winget_note = ""
+        self._skip_reason = ""
+        self._pr_block_reason = ""
+        self._pr_block_actionable = False
+        self._skip_pr_check_keys: set = set()
+        self._last_submission_url = ""
 
     def _load_config(self, config_path: str) -> Dict:
         """加载配置文件"""
@@ -104,9 +118,13 @@ class VersionChecker:
             response.raise_for_status()
             data = response.json()
             tag_name = data.get("tag_name", "")
-            return self._parse_version(tag_name, parser)
+            parsed = self._parse_version(tag_name, parser)
+            if parsed is None and not self._version_note:
+                self._version_note = f"could not parse version from tag {tag_name}"
+            return parsed
         except Exception as e:
             print(f"Error fetching GitHub version for {owner}/{repo}: {e}")
+            self._version_note = f"error fetching GitHub version for {owner}/{repo}: {e}"
             return None
 
     def _get_api_version(self, source: Dict, parser: Dict) -> Optional[str]:
@@ -127,6 +145,7 @@ class VersionChecker:
             return version
         except Exception as e:
             print(f"Error fetching API version from {url}: {e}")
+            self._version_note = f"error fetching API version from {url}: {e}"
             return None
 
     def _get_webpage_version(self, source: Dict, parser: Dict) -> Optional[str]:
@@ -142,9 +161,11 @@ class VersionChecker:
             match = re.search(pattern, content)
             if match:
                 return match.group(1)
+            self._version_note = f"webpage {url} did not match pattern {pattern}"
             return None
         except Exception as e:
             print(f"Error fetching webpage version from {url}: {e}")
+            self._version_note = f"error fetching webpage version from {url}: {e}"
             return None
 
     def _parse_version(self, raw_version: str, parser: Dict) -> Optional[str]:
@@ -157,11 +178,14 @@ class VersionChecker:
 
             if tag_filter and not re.match(tag_filter, raw_version):
                 print(f"Tag {raw_version} does not match filter {tag_filter}")
+                self._version_note = f"tag {raw_version} does not match filter {tag_filter}"
                 return None
 
             match = re.search(pattern, raw_version)
             if match:
+                self._version_note = ""
                 return match.group(1)
+            self._version_note = f"tag {raw_version} does not match pattern {pattern}"
             return None
         elif parser_type == "jsonpath":
             return raw_version
@@ -192,6 +216,7 @@ class VersionChecker:
             package_dir = winget_package_dir(winget_id)
             if not package_dir:
                 print(f"Invalid winget-id format: {winget_id}")
+                self._winget_note = f"invalid winget-id format: {winget_id}"
                 return None
 
             url = f"https://api.github.com/repos/microsoft/winget-pkgs/contents/{package_dir}"
@@ -199,12 +224,14 @@ class VersionChecker:
 
             if response.status_code == 404:
                 print(f"Package {winget_id} not found in winget-pkgs")
+                self._winget_note = f"package {winget_id} not found in winget-pkgs"
                 return None
 
             response.raise_for_status()
             data = response.json()
             if not isinstance(data, list):
                 print(f"Unexpected contents response for {winget_id}")
+                self._winget_note = f"unexpected contents response for {winget_id}"
                 return None
 
             version_dirs = [item["name"] for item in data if item.get("type") == "dir"]
@@ -212,12 +239,14 @@ class VersionChecker:
 
             if not version_dirs:
                 print(f"No version directories found for {winget_id}")
+                self._winget_note = f"no version directories found for {winget_id}"
                 return None
 
             # Numeric order: lexicographic sort treats 1.9.0 as newer than 1.10.0.
             latest_version_dir = select_latest_version(version_dirs)
             if not latest_version_dir:
                 print(f"No numeric version directories found for {winget_id}")
+                self._winget_note = f"no numeric version directories found for {winget_id}"
                 return None
             self._latest_dir_by_id[winget_id] = latest_version_dir
 
@@ -241,6 +270,7 @@ class VersionChecker:
             return latest_version_dir
         except Exception as e:
             print(f"Error getting current winget version for {winget_id}: {e}")
+            self._winget_note = f"error getting current winget version for {winget_id}: {e}"
             return None
 
     def _compare_versions(self, v1: str, v2: str) -> int:
@@ -278,21 +308,76 @@ class VersionChecker:
         if url:
             print(f"  {url}")
 
-    def _has_existing_pr(self, winget_id: str, version: str) -> bool:
-        """Skip when an open, merged, or closed PR already targets this version.
+    def _pull_request_comment_bodies(self, number: int) -> Optional[List[str]]:
+        """Comment bodies for a winget-pkgs pull request.
 
-        Komac refuses to open another pull request for the same package version
-        and exits 0, including when the earlier request was closed without merge.
-        Search failures do not block the run.
+        Returns None when the comments could not be read. Two pages are enough
+        to see a stale-close comment without walking a long thread.
         """
+        if not number:
+            return None
+        bodies: List[str] = []
+        url = f"https://api.github.com/repos/microsoft/winget-pkgs/issues/{number}/comments"
+        for page in (1, 2):
+            try:
+                response = self._get(url, params={"per_page": 100, "page": page}, timeout=30)
+                if response.status_code == 404:
+                    return bodies
+                response.raise_for_status()
+                data = response.json()
+            except Exception as exc:
+                print(f"  Warning: failed to read comments on PR #{number}: {exc}")
+                return None
+            if not isinstance(data, list):
+                print(f"  Warning: unexpected comment response for PR #{number}")
+                return None
+            bodies.extend(
+                str(item.get("body") or "") for item in data if isinstance(item, dict)
+            )
+            if len(data) < 100:
+                break
+        return bodies
+
+    def _describe_pull_requests(self, pull_requests: List[Dict[str, Any]]) -> str:
+        parts: List[str] = []
+        for pull_request in pull_requests:
+            state = pull_request_state_label(pull_request)
+            number = pull_request.get("number")
+            url = pull_request_url(pull_request)
+            label = f"{state} #{number}"
+            if url:
+                label = f"{label} {url}"
+            parts.append(label)
+        return "; ".join(parts)
+
+    def _has_existing_pr(self, winget_id: str, version: str) -> bool:
+        """Skip when an open, merged, or intentionally closed PR targets this version.
+
+        A closed pull request that was not merged is still a skip, unless every
+        such pull request was closed as stale. Stale closures may be submitted
+        again. Komac 2.17.2 in CI exits 0 without opening a pull request when
+        any pull request already exists, so a stale resubmission is recorded in
+        ``_skip_pr_check_keys`` and later passed as ``--skip-pr-check``.
+
+        Search failures do not block the run. A comment lookup failure does
+        block resubmission, because an intentional close must not be retried
+        just because the stale check could not be read.
+        """
+        self._pr_block_reason = ""
+        self._pr_block_actionable = False
         open_query = (
             f'repo:microsoft/winget-pkgs is:pr is:open "{winget_id}" "{version}"'
         )
         open_items = self._search_pull_requests(open_query)
         if open_items:
             titled = matching_pull_requests(open_items, winget_id, version)
-            for pr in titled or open_items:
+            chosen = titled or open_items
+            for pr in chosen:
                 self._log_existing_pr(pr)
+            self._pr_block_reason = (
+                f"open pull request already exists for {version}: "
+                + self._describe_pull_requests(list(chosen))
+            )
             return True
 
         # is:closed includes merged pull requests and ones closed without merge.
@@ -303,9 +388,58 @@ class VersionChecker:
         matched = matching_pull_requests(closed_items, winget_id, version)
         if not matched:
             return False
+        merged = [pr for pr in matched if pull_request_state_label(pr) == "merged"]
+        closed_unmerged = [pr for pr in matched if pull_request_state_label(pr) == "closed"]
         for pr in matched:
             self._log_existing_pr(pr)
-        return True
+        if merged:
+            self._pr_block_reason = (
+                f"merged pull request already exists for {version}: "
+                + self._describe_pull_requests(merged)
+            )
+            return True
+
+        stale: List[Dict[str, Any]] = []
+        blocking: List[Dict[str, Any]] = []
+        unknown: List[Dict[str, Any]] = []
+        for pr in closed_unmerged:
+            if closed_as_stale(pr, comments=[]):
+                stale.append(pr)
+                continue
+            number = int(pr.get("number") or 0)
+            comments = self._pull_request_comment_bodies(number)
+            if comments is None:
+                unknown.append(pr)
+                continue
+            if closed_as_stale(pr, comments):
+                stale.append(pr)
+            else:
+                blocking.append(pr)
+
+        if unknown:
+            self._pr_block_actionable = True
+            self._pr_block_reason = (
+                f"closed pull request for {version} could not be checked for a stale closure: "
+                + self._describe_pull_requests(unknown)
+            )
+            return True
+        if blocking:
+            self._pr_block_reason = (
+                f"closed pull request for {version} was not closed as stale: "
+                + self._describe_pull_requests(blocking)
+            )
+            return True
+        if not stale:
+            self._pr_block_reason = f"pull request already exists for {version}"
+            return True
+
+        described = self._describe_pull_requests(stale)
+        print(
+            f"  Closed pull request for {winget_id} {version} was closed as stale; "
+            f"resubmitting ({described})"
+        )
+        self._skip_pr_check_keys.add((winget_id, version))
+        return False
 
     def _fetch_previous_installers(self, package: Dict, current_version: str) -> Optional[Dict[str, Any]]:
         """Load the latest merged installer manifest. None when it cannot be read."""
@@ -418,6 +552,7 @@ class VersionChecker:
         reason = find_duplicate_reason(selected)
         if reason:
             print(f"Skipping update for {package['id']}: {reason}")
+            self._skip_reason = reason
             return None
         print(f"  {headline}")
         for item in selected:
@@ -543,24 +678,25 @@ class VersionChecker:
         )
         self._log_release_asset_notes(matched, tag)
         if matched["ambiguous"]:
-            print(
-                f"Skipping update for {pkg_id}: ambiguous GitHub release assets; "
-                + "; ".join(matched["ambiguous"])
-            )
+            reason = "ambiguous GitHub release assets; " + "; ".join(matched["ambiguous"])
+            print(f"Skipping update for {pkg_id}: {reason}")
+            self._skip_reason = reason
             self._release_reported = True
             return None
         selected = matched["installers"]
         if not selected:
-            print(
-                f"Skipping update for {pkg_id}: GitHub release {tag} has no usable Windows installer"
-            )
+            reason = f"GitHub release {tag} has no usable Windows installer"
+            print(f"Skipping update for {pkg_id}: {reason}")
+            self._skip_reason = reason
             self._release_reported = True
             return None
         if not self._config_urls_ok(package, selected):
-            print(
-                f"Skipping update for {pkg_id}: release installer URL check failed; "
+            reason = (
+                "release installer URL check failed; "
                 "not dropping architectures based on an unverified asset"
             )
+            print(f"Skipping update for {pkg_id}: {reason}")
+            self._skip_reason = reason
             self._release_reported = True
             return None
         self._release_reported = True
@@ -624,6 +760,7 @@ class VersionChecker:
         if self._release_reported:
             return None
         print(f"Skipping update for {pkg_id}: {config_failure}")
+        self._skip_reason = config_failure
         return None
 
     def _duplicate_reason_in_output(self, output_dir: str, stdout: str) -> Optional[str]:
@@ -693,6 +830,7 @@ class VersionChecker:
         declined because a pull request for this version already exists.
         """
         print(f"Executing: {' '.join(command)}")
+        self._last_submission_url = ""
         try:
             result = subprocess.run(
                 command,
@@ -711,15 +849,19 @@ class VersionChecker:
         status = classify_komac_submit_output(
             result.returncode, result.stdout or "", result.stderr or ""
         )
+        combined = f"{result.stdout or ''}\n{result.stderr or ''}"
+        urls = extract_winget_pull_request_urls(combined)
+        # A stale resubmission mentions the old pull request before the new one.
+        if urls and status == "created":
+            self._last_submission_url = urls[-1]
+        else:
+            self._last_submission_url = urls[0] if urls else ""
         if status == "created":
             print("Successfully executed komac")
             print(result.stdout)
             return "created"
         if status == "skipped":
-            urls = extract_winget_pull_request_urls(
-                f"{result.stdout or ''}\n{result.stderr or ''}"
-            )
-            url_text = f": {urls[0]}" if urls else ""
+            url_text = f": {self._last_submission_url}" if self._last_submission_url else ""
             print(
                 f"Skipping update for {package_id}: komac left an existing "
                 f"pull request in place{url_text}"
@@ -797,10 +939,9 @@ class VersionChecker:
         pkg_id = package["id"]
         winget_id = package["winget-id"]
         if shutil.which("komac") is None:
-            print(
-                f"Skipping update for {pkg_id}: Komac is not installed, so inherited "
-                "installer rows cannot be removed safely"
-            )
+            reason = "Komac is not installed, so inherited installer rows cannot be removed safely"
+            print(f"Skipping update for {pkg_id}: {reason}")
+            self._record_outcome(package, "skipped", reason, actionable=True, version=version)
             return True
         urls = unique_urls(installers)
         with tempfile.TemporaryDirectory(prefix="komac-dry-run-") as output_dir:
@@ -817,38 +958,53 @@ class VersionChecker:
                     env=self._komac_env(),
                 )
             except subprocess.TimeoutExpired:
-                print(f"Skipping update for {pkg_id}: komac dry-run timed out")
+                reason = "komac dry-run timed out"
+                print(f"Skipping update for {pkg_id}: {reason}")
+                self._record_outcome(package, "skipped", reason, actionable=True, version=version)
                 return True
             except Exception as exc:
-                print(f"Skipping update for {pkg_id}: komac dry-run failed: {exc}")
+                reason = f"komac dry-run failed: {exc}"
+                print(f"Skipping update for {pkg_id}: {reason}")
+                self._record_outcome(package, "skipped", reason, actionable=True, version=version)
                 return True
             if result.returncode != 0:
                 print(f"  komac dry-run failed with return code {result.returncode}")
                 print(f"  STDOUT: {result.stdout}")
                 print(f"  STDERR: {result.stderr}")
-                print(f"Skipping update for {pkg_id}: komac dry-run exited {result.returncode}")
+                reason = f"komac dry-run exited {result.returncode}"
+                print(f"Skipping update for {pkg_id}: {reason}")
+                self._record_outcome(package, "skipped", reason, actionable=True, version=version)
                 return True
             manifest_path = self._installer_manifest_path(output_dir)
             if manifest_path is None:
-                print(f"Skipping update for {pkg_id}: komac dry-run did not write an installer manifest")
+                reason = "komac dry-run did not write an installer manifest"
+                print(f"Skipping update for {pkg_id}: {reason}")
+                self._record_outcome(package, "skipped", reason, actionable=True, version=version)
                 return True
             original = manifest_path.read_text(encoding="utf-8")
             self._ensure_installer_sha256(installers, original)
             rewritten, rewrite_error = rebuild_installer_manifest(original, installers)
             if rewritten is None:
                 print(f"Skipping update for {pkg_id}: {rewrite_error}")
+                self._record_outcome(
+                    package, "skipped", rewrite_error or "manifest rewrite failed",
+                    actionable=True, version=version,
+                )
                 return True
             problem = cleaned_manifest_problems(rewritten, installers, dropped)
             if problem:
                 print(f"Skipping update for {pkg_id}: {problem}")
+                self._record_outcome(package, "skipped", problem, actionable=True, version=version)
                 return True
             manifest_path.write_text(rewritten, encoding="utf-8")
             duplicate = self._duplicate_reason_in_output(output_dir, result.stdout or "")
             if duplicate:
                 print(f"Skipping update for {pkg_id}: {duplicate}")
+                self._record_outcome(package, "skipped", duplicate, actionable=True, version=version)
                 return True
             submit = build_komac_submit_command(output_dir)
             status = self._execute_komac_update(pkg_id, submit)
+            self._record_submission(package, version, status)
             if status == "failed":
                 self.submission_failures.append(pkg_id)
                 return False
@@ -861,6 +1017,7 @@ class VersionChecker:
         reason = find_duplicate_reason(installers)
         if reason:
             print(f"Skipping update for {pkg_id}: {reason}")
+            self._record_outcome(package, "skipped", reason, actionable=True, version=version)
             return True
         plan = self._manifest_plans.get(pkg_id) or {}
         urls = unique_urls(installers)
@@ -876,13 +1033,162 @@ class VersionChecker:
         dry_reason = self._dry_run_duplicate_reason(winget_id, version, urls)
         if dry_reason:
             print(f"Skipping update for {pkg_id}: {dry_reason}")
+            self._record_outcome(package, "skipped", dry_reason, actionable=True, version=version)
             return True
-        command = build_komac_update_command(winget_id, version, urls, submit=True)
+        skip_pr_check = (winget_id, version) in self._skip_pr_check_keys
+        if skip_pr_check:
+            print(
+                f"  Passing --skip-pr-check so Komac can resubmit {winget_id} {version} "
+                "after a stale close"
+            )
+        command = build_komac_update_command(
+            winget_id, version, urls, submit=True, skip_pr_check=skip_pr_check
+        )
         status = self._execute_komac_update(pkg_id, command)
+        self._record_submission(package, version, status)
         if status == "failed":
             self.submission_failures.append(pkg_id)
             return False
         return True
+
+    def _record_outcome(
+        self,
+        package: Dict[str, Any],
+        status: str,
+        reason: str,
+        *,
+        actionable: bool = False,
+        version: str = "",
+        url: str = "",
+    ) -> None:
+        self.outcomes.append(
+            {
+                "id": package.get("id") or "",
+                "winget_id": package.get("winget-id") or "",
+                "status": status,
+                "reason": reason,
+                "actionable": actionable,
+                "version": version,
+                "url": url,
+            }
+        )
+
+    def _record_submission(self, package: Dict[str, Any], version: str, status: str) -> None:
+        url = self._last_submission_url
+        if status == "created":
+            self._record_outcome(
+                package,
+                "submitted",
+                f"submitted {version}",
+                version=version,
+                url=url,
+            )
+            return
+        if status == "skipped":
+            reason = "komac left an existing pull request in place"
+            if url:
+                reason = f"{reason}: {url}"
+            self._record_outcome(package, "skipped", reason, version=version, url=url)
+            return
+        detail = "komac submission failed"
+        if url:
+            detail = f"{detail}: {url}"
+        self._record_outcome(
+            package, "failed", detail, actionable=True, version=version, url=url
+        )
+
+    def _repository_owner(self) -> str:
+        owner = (os.environ.get("GITHUB_REPOSITORY_OWNER") or "").strip()
+        if owner:
+            return owner
+        repository = (os.environ.get("GITHUB_REPOSITORY") or "").strip()
+        if "/" in repository:
+            return repository.split("/", 1)[0]
+        return ""
+
+    def _search_open_pull_requests(self, query: str) -> Optional[List[Dict[str, Any]]]:
+        """One page of open pull requests. None when the search cannot be read."""
+        try:
+            response = self._get(
+                "https://api.github.com/search/issues",
+                params={"q": query, "per_page": 100},
+                timeout=30,
+            )
+            response.raise_for_status()
+            items = response.json().get("items", [])
+            if not isinstance(items, list):
+                return None
+            return items
+        except Exception as exc:
+            print(f"  Warning: failed to search open pull requests ({query}): {exc}")
+            return None
+
+    def _collect_validation_errors(self) -> None:
+        """Find open winget-pkgs PRs with a validation-error label.
+
+        Uses the repository owner's open pull requests plus a few searches for
+        tracked package ids. An API error is recorded and does not fail the job.
+        """
+        packages = self.config.get("packages") or []
+        winget_ids = [str(package.get("winget-id") or "") for package in packages]
+        owner = self._repository_owner()
+        queries = validation_search_queries(owner, winget_ids)
+        if not queries:
+            self.validation_error = "no repository owner or tracked packages to search"
+            print(f"Warning: {self.validation_error}")
+            return
+        collected: List[Dict[str, Any]] = []
+        errors: List[str] = []
+        for query in queries:
+            items = self._search_open_pull_requests(query)
+            if items is None:
+                errors.append(query)
+                continue
+            collected.extend(items)
+        if errors and not collected:
+            self.validation_error = "GitHub search failed for validation-error pull requests"
+        elif errors:
+            self.validation_error = (
+                f"GitHub search failed for {len(errors)} validation-error quer"
+                + ("y" if len(errors) == 1 else "ies")
+            )
+        if self.validation_error:
+            print(f"Warning: {self.validation_error}")
+        self.validation_pull_requests = select_validation_error_pull_requests(
+            collected, owner=owner, winget_ids=winget_ids
+        )
+        if not self.validation_pull_requests:
+            print("No open winget-pkgs pull requests with a validation-error label")
+            return
+        print("Open winget-pkgs pull requests with validation errors:")
+        for pull_request in self.validation_pull_requests:
+            labels = ", ".join(pull_request.get("labels") or [])
+            print(
+                f"  Validation error: {pull_request.get('title')} "
+                f"#{pull_request.get('number')} [{labels}]"
+            )
+            if pull_request.get("url"):
+                print(f"  {pull_request['url']}")
+
+    def _write_step_summary(self) -> None:
+        summary = render_step_summary(
+            self.outcomes,
+            self.validation_pull_requests,
+            self.validation_error,
+        )
+        print("\n" + summary)
+        path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if not path:
+            return
+        try:
+            with open(path, "a", encoding="utf-8") as handle:
+                if not summary.startswith("\n"):
+                    handle.write("\n")
+                handle.write(summary)
+                if not summary.endswith("\n"):
+                    handle.write("\n")
+        except OSError as exc:
+            print(f"Warning: could not write GITHUB_STEP_SUMMARY: {exc}")
 
     def run_checks(self) -> int:
         """Run version detection. Returns the number of failed submissions."""
@@ -890,18 +1196,29 @@ class VersionChecker:
 
         for package in packages:
             pkg_id = package["id"]
+            self._skip_reason = ""
+            self._version_note = ""
+            self._winget_note = ""
+            self._pr_block_reason = ""
+            self._pr_block_actionable = False
             print(f"\nChecking package: {pkg_id}")
 
             latest_version = self._get_latest_version(package)
             if not latest_version:
+                reason = self._version_note or f"failed to get latest version for {pkg_id}"
                 print(f"Failed to get latest version for {pkg_id}")
+                self._record_outcome(package, "skipped", reason, actionable=True)
                 continue
 
             print(f"Latest version: {latest_version}")
 
             current_version = self._get_current_winget_version(package)
             if not current_version:
+                reason = self._winget_note or f"failed to get current winget version for {pkg_id}"
                 print(f"Failed to get current winget version for {pkg_id}")
+                self._record_outcome(
+                    package, "skipped", reason, actionable=True, version=latest_version
+                )
                 continue
 
             print(f"Current version: {current_version}")
@@ -909,22 +1226,48 @@ class VersionChecker:
             comparison = self._compare_versions(latest_version, current_version)
             if comparison <= 0:
                 print(f"No update needed for {pkg_id}")
+                self._record_outcome(
+                    package,
+                    "skipped",
+                    f"no update needed ({current_version})",
+                    version=current_version,
+                )
                 continue
 
             print(f"Update available: {current_version} -> {latest_version}")
             winget_id = package["winget-id"]
             if self._version_already_published(package, latest_version):
-                print(f"Skipping update for {pkg_id}: version {latest_version} is already published")
+                reason = f"version {latest_version} is already published"
+                print(f"Skipping update for {pkg_id}: {reason}")
+                self._record_outcome(package, "skipped", reason, version=latest_version)
                 continue
             if self._has_existing_pr(winget_id, latest_version):
-                print(f"Skipping update for {pkg_id}: PR already exists for {latest_version}")
+                reason = self._pr_block_reason or f"PR already exists for {latest_version}"
+                print(f"Skipping update for {pkg_id}: {reason}")
+                self._record_outcome(
+                    package,
+                    "skipped",
+                    reason,
+                    actionable=self._pr_block_actionable,
+                    version=latest_version,
+                )
                 continue
 
             installers = self._resolve_update_installers(package, current_version, latest_version)
             if installers is None:
+                reason = self._skip_reason or f"update skipped for {latest_version}"
+                self._record_outcome(
+                    package, "skipped", reason, actionable=True, version=latest_version
+                )
                 continue
             self._submit_update(package, latest_version, installers)
 
+        try:
+            self._collect_validation_errors()
+        except Exception as exc:
+            self.validation_error = f"validation-error check failed: {exc}"
+            print(f"Warning: {self.validation_error}")
+        self._write_step_summary()
         return len(self.submission_failures)
 
 
