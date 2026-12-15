@@ -2,9 +2,11 @@
 
 These helpers build one URL per distinct installer, choose Windows assets from
 a GitHub release when templates miss, and rebuild a dry-run installer manifest
-so added or removed rows are what ``komac submit`` sends. Komac 2.17.2 is the
-pinned release. In CI it exits 0 without opening a pull request when one
-already exists; ``--skip-pr-check`` is reserved for a stale close.
+so added or removed rows are what ``komac submit`` sends. When the installer
+set is unchanged, a URL with one established architecture is passed as
+``url|arch`` so Komac keeps that architecture. Komac 2.17.2 is the pinned
+release. In CI it exits 0 without opening a pull request when one already
+exists; ``--skip-pr-check`` is reserved for a stale close.
 """
 
 from __future__ import annotations
@@ -24,6 +26,9 @@ import yaml
 # Winget treats zip/msix/appx as archives and includes the nested installer
 # type in the duplicate-installer identity.
 ARCHIVE_INSTALLER_TYPES = {"zip", "msix", "appx"}
+
+# Names Komac 2.17 accepts after ``url|`` (``Architecture::from_str``).
+KOMAC_ARCHITECTURES = frozenset({"x86", "x64", "arm", "arm64", "neutral"})
 
 # How many numeric components to pad so 1.2 and 1.2.0 sort as the same release.
 _VERSION_PAD = 8
@@ -236,6 +241,59 @@ def unique_urls(installers: Sequence[Dict[str, Any]]) -> List[str]:
         seen.add(url)
         urls.append(url)
     return urls
+
+
+def architecture_overrides(
+    installers: Sequence[Dict[str, Any]],
+) -> Dict[str, Optional[str]]:
+    """Map each installer URL to the architecture Komac must keep.
+
+    The value is that architecture when every selected row for the URL names
+    the same Komac architecture. The value is None when the URL is shared by
+    more than one architecture, or the only name is not one Komac accepts on
+    a ``url|arch`` suffix. Callers must not pick an architecture for a None
+    entry.
+    """
+    grouped: Dict[str, List[str]] = {}
+    for installer in installers:
+        url = str(installer.get("url") or "")
+        if not url:
+            continue
+        arches = grouped.setdefault(url, [])
+        arch = normalize_arch(installer.get("architecture"))
+        if arch and arch not in arches:
+            arches.append(arch)
+    overrides: Dict[str, Optional[str]] = {}
+    for url, arches in grouped.items():
+        if len(arches) == 1 and arches[0] in KOMAC_ARCHITECTURES and "|" not in url:
+            overrides[url] = arches[0]
+        else:
+            overrides[url] = None
+    return overrides
+
+
+def komac_update_urls(installers: Sequence[Dict[str, Any]]) -> List[str]:
+    """``--urls`` arguments for a same-shape ``komac update``.
+
+    A URL whose architecture is already established is passed as ``url|arch``.
+    Komac 2.17 applies that suffix after it reads the installer, so an Inno
+    file that reports x86 still keeps the architecture from the previous
+    manifest. A URL used by more than one architecture is passed unchanged.
+    """
+    overrides = architecture_overrides(installers)
+    arguments: List[str] = []
+    seen = set()
+    for installer in installers:
+        url = str(installer.get("url") or "")
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        arch = overrides.get(url)
+        if arch:
+            arguments.append(f"{url}|{arch}")
+        else:
+            arguments.append(url)
+    return arguments
 
 
 def config_installer_template(installer: Dict[str, Any]) -> str:
@@ -993,7 +1051,13 @@ def needs_manifest_rewrite(
     selected: Sequence[Dict[str, Any]],
     dropped: Sequence[Dict[str, Any]],
 ) -> bool:
-    """True when ``komac update --urls`` would keep a stale row or skip a new one."""
+    """True when ``komac update --urls`` would keep a stale row or skip a new one.
+
+    An unchanged installer identity can still be relabeled: Komac often reads
+    an Inno installer as ``x86``. That case stays on the normal update path,
+    which passes ``url|arch`` and restores the previous architecture when the
+    dry-run disagrees. It is not a structural rewrite.
+    """
     if dropped:
         return True
     previous_ids = [installer_identity(item) for item in previous]
@@ -1172,6 +1236,99 @@ def cleaned_manifest_problems(
         if old_url and old_url not in selected_urls and old_url in found_urls:
             return f"cleaned manifest still contains stale installer URL {old_url}"
     return None
+
+
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_KOMAC_MANIFEST_HEADER = re.compile(r"(?m)^# Created with komac\b")
+
+
+def split_komac_printed_manifests(stdout: str) -> List[str]:
+    """Split a Komac dry-run printout into manifest documents.
+
+    Komac 2.17.2 prints each manifest, starting with ``# Created with komac``,
+    and returns before it writes ``--output`` when ``--dry-run`` is set. A
+    leading status line is ignored. Only chunks that parse as a mapping with
+    ``ManifestType`` are returned.
+    """
+    text = _ANSI_ESCAPE.sub("", stdout or "").replace("\r\n", "\n").replace("\r", "\n")
+    starts = [match.start() for match in _KOMAC_MANIFEST_HEADER.finditer(text)]
+    if not starts:
+        return []
+    chunks: List[str] = []
+    for index, start in enumerate(starts):
+        end = starts[index + 1] if index + 1 < len(starts) else len(text)
+        chunk = text[start:end].strip() + "\n"
+        try:
+            loaded = yaml.safe_load(chunk)
+        except yaml.YAMLError:
+            continue
+        if isinstance(loaded, dict) and loaded.get("ManifestType"):
+            chunks.append(chunk)
+    return chunks
+
+
+def _selected_architectures_by_url(
+    selected: Sequence[Dict[str, Any]],
+) -> Dict[str, set]:
+    grouped: Dict[str, set] = {}
+    for installer in selected:
+        url = str(installer.get("url") or "")
+        if not url:
+            continue
+        arch = normalize_arch(installer.get("architecture"))
+        if arch:
+            grouped.setdefault(url, set()).add(arch)
+    return grouped
+
+
+def align_installer_architectures(
+    text: str,
+    selected: Sequence[Dict[str, Any]],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Restore established Architecture values that Komac replaced.
+
+    Returns ``(yaml, None)``. ``yaml`` is ``text`` when every label already
+    matches. Returns ``(None, reason)`` when a URL has several selected
+    architectures and Komac wrote one that is not among them: that label is
+    ambiguous, so it is left unchanged and the caller skips the submission.
+    """
+    overrides = architecture_overrides(selected)
+    allowed = _selected_architectures_by_url(selected)
+    yaml = _round_trip_yaml()
+    try:
+        data = yaml.load(text or "")
+    except Exception as exc:
+        return None, f"installer manifest could not be parsed to keep architecture: {exc}"
+    installers = data.get("Installers") if isinstance(data, dict) else None
+    if not isinstance(installers, list):
+        return None, "installer manifest has no Installers list to keep architecture"
+    changed = False
+    for node in installers:
+        if not isinstance(node, dict):
+            continue
+        url = str(node.get("InstallerUrl") or "")
+        if not url or (url not in overrides and url not in allowed):
+            continue
+        current = normalize_arch(str(node.get("Architecture") or ""))
+        desired = overrides.get(url)
+        if not desired:
+            choices = allowed.get(url) or set()
+            if choices and current and current not in choices:
+                labels = ", ".join(sorted(choices))
+                written = current or "?"
+                return None, (
+                    f"ambiguous architecture for {url}: previous manifest has {labels}, "
+                    f"Komac wrote {written}"
+                )
+            continue
+        if current != desired:
+            node["Architecture"] = desired
+            changed = True
+    if not changed:
+        return text, None
+    buffer = StringIO()
+    yaml.dump(data, buffer)
+    return buffer.getvalue(), None
 
 
 def build_komac_update_command(

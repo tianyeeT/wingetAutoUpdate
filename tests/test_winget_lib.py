@@ -13,16 +13,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from check_updates import VersionChecker  # noqa: E402
 from winget_lib import (  # noqa: E402
+    align_installer_architectures,
     build_komac_update_command,
     compare_versions,
     duplicates_in_manifest_text,
     expand_config_installers,
     expand_url,
     find_duplicate_reason,
+    komac_update_urls,
+    needs_manifest_rewrite,
     parse_installer_manifest,
     plan_installer_updates,
     previous_coverage_gaps,
     select_latest_version,
+    split_komac_printed_manifests,
     substitute_version,
     title_matches_package,
     unique_urls,
@@ -445,6 +449,170 @@ class PlanSyncTests(unittest.TestCase):
         plan = plan_installer_updates(config, manifest, "3.0.5")
         self.assertEqual(plan["relabels"][0]["to"], "x86")
         self.assertEqual(plan["adds"], [])
+
+
+class PreviousArchitectureTests(unittest.TestCase):
+    def test_same_shape_update_does_not_use_the_structural_rewrite(self):
+        previous = [
+            {
+                "architecture": "x64",
+                "installer_type": "inno",
+                "url": "https://example/ml-player-setup-6.7.2.exe",
+            }
+        ]
+        selected = [
+            {
+                "architecture": "x64",
+                "installer_type": "inno",
+                "url": "https://example/ml-player-setup-6.8.0.exe",
+            }
+        ]
+        self.assertFalse(needs_manifest_rewrite(previous, selected, []))
+
+    def test_komac_urls_lock_one_architecture_and_leave_a_shared_url_alone(self):
+        locked = komac_update_urls(
+            [
+                {
+                    "architecture": "x64",
+                    "url": "https://example/ml-player-setup-6.8.0.exe",
+                }
+            ]
+        )
+        self.assertEqual(locked, ["https://example/ml-player-setup-6.8.0.exe|x64"])
+
+        paired = komac_update_urls(
+            [
+                {"architecture": "x64", "url": "https://example/app-x64.zip"},
+                {"architecture": "arm64", "url": "https://example/app-arm64.zip"},
+            ]
+        )
+        self.assertEqual(
+            paired,
+            ["https://example/app-x64.zip|x64", "https://example/app-arm64.zip|arm64"],
+        )
+
+        shared = komac_update_urls(
+            [
+                {"architecture": "x64", "scope": "user", "url": "https://example/qaac.zip"},
+                {"architecture": "x86", "scope": "user", "url": "https://example/qaac.zip"},
+            ]
+        )
+        self.assertEqual(shared, ["https://example/qaac.zip"])
+
+        scopes = komac_update_urls(
+            [
+                {"architecture": "x64", "scope": "user", "url": "https://example/same.exe"},
+                {"architecture": "x64", "scope": "machine", "url": "https://example/same.exe"},
+            ]
+        )
+        self.assertEqual(scopes, ["https://example/same.exe|x64"])
+
+        self.assertEqual(
+            komac_update_urls([{"architecture": "neutral", "url": "https://example/tool.zip"}]),
+            ["https://example/tool.zip|neutral"],
+        )
+        self.assertEqual(
+            komac_update_urls([{"architecture": "", "url": "https://example/tool.zip"}]),
+            ["https://example/tool.zip"],
+        )
+        self.assertEqual(
+            komac_update_urls(
+                [{"architecture": "x64", "url": "https://example/already|x86.exe"}]
+            ),
+            ["https://example/already|x86.exe"],
+        )
+
+    def test_align_restores_x64_when_komac_wrote_x86(self):
+        url = "https://example/ml-player-setup-6.8.0.exe"
+        sha = "A" * 64
+        text = f"""
+PackageIdentifier: MarcoML.ml-player
+PackageVersion: 6.8.0
+InstallerType: inno
+ProductCode: '{{guid}}'
+Installers:
+- Architecture: x86
+  InstallerUrl: {url}
+  InstallerSha256: {sha}
+ManifestType: installer
+ManifestVersion: 1.10.0
+"""
+        corrected, error = align_installer_architectures(
+            text, [{"architecture": "x64", "url": url}]
+        )
+        self.assertIsNone(error)
+        parsed = parse_installer_manifest(corrected)
+        self.assertEqual([item["architecture"] for item in parsed["installers"]], ["x64"])
+        self.assertEqual(parsed["installers"][0]["url"], url)
+        self.assertEqual(parsed["installers"][0]["sha256"], sha)
+        self.assertIn("ProductCode:", corrected)
+        self.assertNotIn("Architecture: x86", corrected)
+
+    def test_align_leaves_a_matching_manifest_unchanged(self):
+        text = """
+Installers:
+- Architecture: x64
+  InstallerUrl: https://example/app.exe
+  InstallerSha256: AAAA
+"""
+        corrected, error = align_installer_architectures(
+            text, [{"architecture": "x64", "url": "https://example/app.exe"}]
+        )
+        self.assertIsNone(error)
+        self.assertIs(corrected, text)
+
+    def test_align_does_not_guess_when_one_url_has_two_architectures(self):
+        url = "https://example/qaac.zip"
+        text = f"""
+Installers:
+- Architecture: arm64
+  InstallerUrl: {url}
+  InstallerSha256: AAAA
+"""
+        corrected, error = align_installer_architectures(
+            text,
+            [
+                {"architecture": "x64", "url": url},
+                {"architecture": "x86", "url": url},
+            ],
+        )
+        self.assertIsNone(corrected)
+        self.assertIn("ambiguous architecture", error)
+
+        allowed, allowed_error = align_installer_architectures(
+            text.replace("arm64", "x86"),
+            [
+                {"architecture": "x64", "url": url},
+                {"architecture": "x86", "url": url},
+            ],
+        )
+        self.assertIsNone(allowed_error)
+        self.assertIn("Architecture: x86", allowed)
+
+    def test_split_komac_printout_keeps_each_manifest(self):
+        stdout = (
+            "Latest version of MarcoML.ml-player: 6.7.2\n"
+            "# Created with komac v2.17.2\r\n"
+            "PackageIdentifier: MarcoML.ml-player\r\n"
+            "ManifestType: installer\r\n"
+            "Installers:\r\n"
+            "- Architecture: x86\r\n"
+            "  InstallerUrl: https://example/setup.exe\r\n"
+            "\r\n"
+            "# Created with komac v2.17.2\r\n"
+            "PackageIdentifier: MarcoML.ml-player\r\n"
+            "ManifestType: defaultLocale\r\n"
+            "\r\n"
+            "# Created with komac v2.17.2\r\n"
+            "PackageIdentifier: MarcoML.ml-player\r\n"
+            "ManifestType: version\r\n"
+        )
+        chunks = split_komac_printed_manifests(stdout)
+        self.assertEqual(
+            [yaml.safe_load(chunk)["ManifestType"] for chunk in chunks],
+            ["installer", "defaultLocale", "version"],
+        )
+        self.assertIn("Architecture: x86", chunks[0])
 
 
 class KomacCommandTests(unittest.TestCase):

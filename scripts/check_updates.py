@@ -14,6 +14,8 @@ import requests
 import yaml
 
 from winget_lib import (
+    align_installer_architectures,
+    architecture_overrides,
     build_komac_submit_command,
     build_komac_update_command,
     cleaned_manifest_problems,
@@ -24,6 +26,7 @@ from winget_lib import (
     extract_winget_pull_request_urls,
     find_duplicate_reason,
     github_asset_sha256,
+    komac_update_urls,
     match_release_assets,
     matching_pull_requests,
     needs_manifest_rewrite,
@@ -36,6 +39,7 @@ from winget_lib import (
     render_step_summary,
     select_latest_version,
     select_validation_error_pull_requests,
+    split_komac_printed_manifests,
     substitute_version,
     unique_urls,
     url_resolves,
@@ -70,6 +74,9 @@ class VersionChecker:
         self._pr_block_actionable = False
         self._skip_pr_check_keys: set = set()
         self._last_submission_url = ""
+        # Dry-run directory whose Architecture labels were restored. The caller
+        # submits it with ``komac submit`` and then deletes it.
+        self._corrected_manifest_dir = ""
 
     def _load_config(self, config_path: str) -> Dict:
         """加载配置文件"""
@@ -783,17 +790,123 @@ class VersionChecker:
                 return reason
         return None
 
-    def _dry_run_duplicate_reason(self, winget_id: str, version: str, urls: List[str]) -> Optional[str]:
+    def _log_architecture_overrides(self, installers: List[Dict[str, Any]]) -> None:
+        counts: Dict[str, set] = {}
+        for installer in installers:
+            url = str(installer.get("url") or "")
+            if not url:
+                continue
+            counts.setdefault(url, set()).add(normalize_arch(installer.get("architecture")))
+        for url, arch in architecture_overrides(installers).items():
+            if arch:
+                print(f"  Keeping architecture {arch} for {url}")
+                continue
+            established = {item for item in counts.get(url, set()) if item}
+            if len(established) > 1:
+                print(
+                    f"  Not overriding architecture for {url}: "
+                    "more than one architecture uses this URL"
+                )
+
+    def _write_printed_manifests(self, output_dir: str, stdout: str) -> bool:
+        """Save a complete Komac printout so a corrected installer can be submitted.
+
+        ``komac submit`` needs the installer, default locale, and version
+        manifests together. A partial printout is left unused.
+        """
+        chunks = split_komac_printed_manifests(stdout)
+        parsed: List[tuple] = []
+        for chunk in chunks:
+            try:
+                loaded = yaml.safe_load(chunk)
+            except yaml.YAMLError:
+                return False
+            if not isinstance(loaded, dict):
+                return False
+            parsed.append((str(loaded.get("ManifestType") or ""), chunk))
+        kinds = {kind for kind, _chunk in parsed}
+        if not {"installer", "defaultLocale", "version"} <= kinds:
+            return False
+        seen: Dict[str, int] = {}
+        for kind, chunk in parsed:
+            seen[kind] = seen.get(kind, 0) + 1
+            if kind == "installer" and seen[kind] == 1:
+                name = "manifest.installer.yaml"
+            elif seen[kind] == 1:
+                name = f"manifest.{kind}.yaml"
+            else:
+                name = f"manifest.{kind}.{seen[kind]}.yaml"
+            Path(output_dir, name).write_text(chunk, encoding="utf-8")
+        return True
+
+    def _restore_dry_run_architectures(
+        self,
+        output_dir: str,
+        installers: List[Dict[str, Any]],
+    ) -> Optional[str]:
+        """Point a dry-run manifest back at the architecture already selected.
+
+        Returns a skip reason when the label cannot be restored without
+        guessing. Sets ``_corrected_manifest_dir`` when the file was changed
+        and must be submitted as written, instead of running ``komac update``
+        again.
+        """
+        manifest_path = self._installer_manifest_path(output_dir)
+        if manifest_path is None:
+            # No installer file to correct. ``url|arch`` on the following
+            # ``komac update --submit`` still asks Komac to keep the architecture.
+            return None
+        original = manifest_path.read_text(encoding="utf-8")
+        corrected, error = align_installer_architectures(original, installers)
+        if error:
+            return error
+        if corrected == original:
+            return None
+        before = {
+            item["url"]: item["architecture"]
+            for item in parse_installer_manifest(original)["installers"]
+        }
+        after = parse_installer_manifest(corrected or "")
+        for item in after["installers"]:
+            old = before.get(item["url"])
+            new = item["architecture"]
+            if old and old != new:
+                print(
+                    f"  Restoring architecture {new} for {item['url']} "
+                    f"(Komac wrote {old})"
+                )
+        problem = find_duplicate_reason(after["installers"])
+        if problem:
+            return problem
+        manifest_path.write_text(corrected or "", encoding="utf-8")
+        self._corrected_manifest_dir = output_dir
+        print("  Submitting the dry-run manifest with the previous architecture restored")
+        return None
+
+    def _dry_run_duplicate_reason(
+        self,
+        winget_id: str,
+        version: str,
+        urls: List[str],
+        installers: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[str]:
         """Run ``komac update --dry-run`` and look for duplicate installer rows.
 
-        Komac 2.14 supports ``--dry-run`` (do not submit) and ``--output``
-        (write the manifests). Returns None when the check passes or Komac is
-        not installed. Returns a reason when the package must be skipped.
+        Returns None when the check passes or Komac is not installed. Returns
+        a reason when the package must be skipped.
+
+        Komac 2.17.2 prints the manifests and does not write ``--output`` when
+        ``--dry-run`` is set. When ``installers`` is set and that printout, or
+        a written installer file, labels a URL with a different architecture
+        than the one already selected, the manifests are corrected and kept in
+        ``_corrected_manifest_dir``.
         """
+        self._corrected_manifest_dir = ""
         if shutil.which("komac") is None:
             print("  komac is not installed; skipping manifest duplicate precheck")
             return None
-        with tempfile.TemporaryDirectory(prefix="komac-dry-run-") as output_dir:
+        output_dir = tempfile.mkdtemp(prefix="komac-dry-run-")
+        try:
             command = build_komac_update_command(
                 winget_id, version, urls, dry_run=True, output=output_dir
             )
@@ -815,7 +928,15 @@ class VersionChecker:
                 print(f"  STDOUT: {result.stdout}")
                 print(f"  STDERR: {result.stderr}")
                 return f"komac dry-run exited {result.returncode}"
-            return self._duplicate_reason_in_output(output_dir, result.stdout or "")
+            reason = self._duplicate_reason_in_output(output_dir, result.stdout or "")
+            if reason or installers is None:
+                return reason
+            if self._installer_manifest_path(output_dir) is None:
+                self._write_printed_manifests(output_dir, result.stdout or "")
+            return self._restore_dry_run_architectures(output_dir, installers)
+        finally:
+            if self._corrected_manifest_dir != output_dir:
+                shutil.rmtree(output_dir, ignore_errors=True)
 
     def _komac_env(self) -> Dict[str, str]:
         env = os.environ.copy()
@@ -1030,21 +1151,34 @@ class VersionChecker:
                 installers,
                 plan.get("dropped") or [],
             )
-        dry_reason = self._dry_run_duplicate_reason(winget_id, version, urls)
+        self._log_architecture_overrides(installers)
+        komac_urls = komac_update_urls(installers)
+        dry_reason = self._dry_run_duplicate_reason(
+            winget_id, version, komac_urls, installers
+        )
         if dry_reason:
             print(f"Skipping update for {pkg_id}: {dry_reason}")
             self._record_outcome(package, "skipped", dry_reason, actionable=True, version=version)
             return True
-        skip_pr_check = (winget_id, version) in self._skip_pr_check_keys
-        if skip_pr_check:
-            print(
-                f"  Passing --skip-pr-check so Komac can resubmit {winget_id} {version} "
-                "after a stale close"
+        corrected_dir = self._corrected_manifest_dir
+        self._corrected_manifest_dir = ""
+        if corrected_dir:
+            try:
+                command = build_komac_submit_command(corrected_dir)
+                status = self._execute_komac_update(pkg_id, command)
+            finally:
+                shutil.rmtree(corrected_dir, ignore_errors=True)
+        else:
+            skip_pr_check = (winget_id, version) in self._skip_pr_check_keys
+            if skip_pr_check:
+                print(
+                    f"  Passing --skip-pr-check so Komac can resubmit {winget_id} {version} "
+                    "after a stale close"
+                )
+            command = build_komac_update_command(
+                winget_id, version, komac_urls, submit=True, skip_pr_check=skip_pr_check
             )
-        command = build_komac_update_command(
-            winget_id, version, urls, submit=True, skip_pr_check=skip_pr_check
-        )
-        status = self._execute_komac_update(pkg_id, command)
+            status = self._execute_komac_update(pkg_id, command)
         self._record_submission(package, version, status)
         if status == "failed":
             self.submission_failures.append(pkg_id)
