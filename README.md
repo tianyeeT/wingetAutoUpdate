@@ -79,11 +79,15 @@ flowchart TD
   rewritePath --> unsafe{"有重复？<br/>dry-run 未通过？<br/>或无法安全<br/>去掉继承行？"}
   unsafe -->|是| skipSubmit["跳过，不提交"]
   unsafe -->|否| submitClean["komac submit<br/>整理后的文件"]
-  archChange -->|否| sameShape["结构不变<br/>komac update --dry-run"]
+  archChange -->|否| sameShape["结构不变<br/>能确定的架构写成 url|arch<br/>komac update --dry-run"]
   sameShape --> dryOk{"有重复，<br/>或 dry-run 未通过？"}
   dryOk -->|是| skipSubmit
-  dryOk -->|否| submitUpdate["komac update --submit"]
+  dryOk -->|否| labelOk{"Komac 改写了<br/>已确定的架构？"}
+  labelOk -->|是| restoreArch["改回上一版架构<br/>komac submit 打印出的清单"]
+  labelOk -->|分不清| skipSubmit
+  labelOk -->|否| submitUpdate["komac update --submit<br/>同样带上 url|arch"]
   submitClean --> outcome{"提交结果"}
+  restoreArch --> outcome
   submitUpdate --> outcome
   outcome -->|"已有 PR"| skipKomac["退出 0，记下链接<br/>不算提交失败"]
   outcome -->|成功| doneOk["本包完成"]
@@ -156,9 +160,9 @@ flowchart TD
 5. 上面两步仍不完整（链接 404、版本号无法套进 URL，或上一版有的架构配置里没有）时，读取该包 GitHub `releases/latest`。tag 对不上这次要提交的版本时，改取 `releases/tags/<version>` 或 `releases/tags/v<version>`。只从资源里挑 Windows 安装包：扩展名是 exe、msi、msix、appx、zip、7z，或文件名含 win/windows，并排除 linux、macos、dmg、AppImage，以及校验和、签名文件。架构从文件名判断（x64/amd64/win64、x86/win32/ia32、arm64/aarch64；`x86_64` 算 x64）。同一架构有多个文件时，配置里的文件名只对上其中一份就用那一份，否则优先沿用上一版清单或配置里的安装类型（exe、zip、msi、7z）。只换了连字符和下划线的文件名（例如 `win-setup` 与 `win_setup`）视为同一个安装包。对不上或分不清的文件会跳过并写明原因。
 6. 上一版清单里的某个架构，在新 release 的资源里确认已经不存在，就从这次提交里去掉，并写明是因为新版本不再提供。仅仅是模板 URL 返回 404、但 release 里仍有改名后的同架构文件时，不会去掉。读不到 release 时也不去掉，整包跳过。
 7. 新 release 里多出来、且能明确判断的 Windows 架构（例如 arm64）会一并提交，不要求 `packages.yaml` 事先写上。
-8. 交给 Komac 的 URL 每种安装包只保留一个（架构，再加上安装类型和 scope）。同一文件给 user / machine 两个 scope 用时，URL 只传一次。
-9. 要删掉已确认消失的架构，或要加上新架构时，脚本先 `komac update --dry-run --output <目录>` 生成清单，再改写其中的 installer：去掉消失的行、写上选中的 URL，并补上新架构（SHA256 用 Komac 已经算好的值，否则用 release asset 的 sha256）。然后用同一套重复项检查（相同的安装类型、架构、locale，且 scope 没有区分开）。通过后执行 `komac submit <目录> --yes`。无法安全改写时跳过，不会提交。同一架构有多份 Windows 安装包时，如果配置里的文件名只对上其中一份，就用那一份，而不是整包跳过。
-10. 不需要改清单结构时，仍用 `komac update --dry-run --output <目录>` 检查重复项，通过后再 `komac update ... --submit`。有重复就跳过。全部包处理完之后，只要有一次提交失败，job 就以非 0 退出。检查结束时，如果设置了 `GITHUB_STEP_SUMMARY`，会写入一份 Markdown：已提交、需要处理的跳过（例如包不存在、tag 过滤不匹配、dry-run 失败）、其它跳过、提交失败，以及仍开着且带 `*Validation-Error*` 标签的 winget-pkgs PR（例如 `URL-Validation-Error`）。校验标签查询失败只记警告，不让 job 失败。
+8. 交给 Komac 的 URL 每种安装包只保留一个（架构，再加上安装类型和 scope）。同一文件给 user / machine 两个 scope 用时，URL 只传一次。安装包集合不变、且这个 URL 只对应一个已经确定的架构时，参数写成 `url|架构`（例如 `url|x64`）。同一个 URL 对应多个架构时不加后缀，也不挑选其中一个。
+9. 要删掉已确认消失的架构，或要加上新架构时，脚本先 `komac update --dry-run --output <目录>` 生成清单，再改写其中的 installer：去掉消失的行、写上选中的 URL，并补上新架构（SHA256 用 Komac 已经算好的值，否则用 release asset 的 sha256）。然后用同一套重复项检查（相同的安装类型、架构、locale，且 scope 没有区分开）。通过后执行 `komac submit <目录> --yes`。无法安全改写时跳过，不会提交。同一架构有多份 Windows 安装包时，如果配置里的文件名只对上其中一份，就用那一份，而不是整包跳过。这条路径仍然传不带 `|架构` 的 URL。
+10. 不需要改清单结构时，仍用 `komac update --dry-run` 检查重复项。Komac 2.17.2 在 `--dry-run` 时把清单打印到标准输出，不写 `--output`。每个 URL 只对应一个架构时，dry-run 和随后的 `komac update ... --submit` 都带上 `url|架构`，让 Komac 在读完安装包之后仍沿用上一版清单的架构。Inno 安装包经常被读成 x86。打印结果（或 dry-run 写出的 installer 文件）如果仍把这个 URL 标成别的架构，就把 `Architecture` 改回上一版的值，再用 `komac submit` 提交这份打印出的清单，避免再跑一遍会重新判断架构的 `update`。同一个 URL 有多个架构、而 Komac 写出的架构又不在其中时，跳过，不猜测。有重复也跳过。全部包处理完之后，只要有一次提交失败，job 就以非 0 退出。检查结束时，如果设置了 `GITHUB_STEP_SUMMARY`，会写入一份 Markdown：已提交、需要处理的跳过（例如包不存在、tag 过滤不匹配、dry-run 失败）、其它跳过、提交失败，以及仍开着且带 `*Validation-Error*` 标签的 winget-pkgs PR（例如 `URL-Validation-Error`）。校验标签查询失败只记警告，不让 job 失败。
 
 ### 更新 workflow 需要的权限和 secret
 
@@ -265,4 +269,4 @@ python -m unittest discover -s tests -v
 
 - Python 3.11
 - `requirements.txt`（含 `ruamel.yaml`，同步时尽量保留 `packages.yaml` 的注释和缩进）
-- [Komac 2.17.2](https://github.com/russellbanks/Komac/releases/tag/v2.17.2)，由更新 workflow 安装（`komac_2.17.2-1_amd64.deb`）。2.14.0 会拒绝 Inno Setup 6.7 安装包。`update` 支持 `--version`、`--urls`、`--submit`、`--dry-run`、`--output` 和 `--skip-pr-check`。增删架构时仍用 `submit <目录> --yes` 提交整理后的清单。`--skip-pr-check` 只在旧 PR 因 Stale 关闭后重新提交时使用
+- [Komac 2.17.2](https://github.com/russellbanks/Komac/releases/tag/v2.17.2)，由更新 workflow 安装（`komac_2.17.2-1_amd64.deb`）。2.14.0 会拒绝 Inno Setup 6.7 安装包。`update` 支持 `--version`、`--urls`、`--submit`、`--dry-run`、`--output` 和 `--skip-pr-check`。`--urls` 里的一项可以写成 `url|架构`（`x86`、`x64`、`arm`、`arm64`、`neutral`），Komac 会在分析安装包之后采用这个架构。增删架构时仍用 `submit <目录> --yes` 提交整理后的清单。`--skip-pr-check` 只在旧 PR 因 Stale 关闭后重新提交时使用

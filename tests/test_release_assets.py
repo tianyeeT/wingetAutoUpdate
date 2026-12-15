@@ -743,6 +743,7 @@ ManifestVersion: 1.10.0
         self.assertEqual(calls[0][1], "update")
         self.assertIn("--dry-run", calls[0])
         self.assertNotIn("--submit", calls[0])
+        self.assertFalse(any("|" in arg for arg in calls[0]))
         self.assertEqual(submitted["command"][1], "submit")
         self.assertIn("--yes", submitted["command"])
         parsed = parse_installer_manifest(submitted["text"])
@@ -856,6 +857,196 @@ ManifestVersion: 1.10.0
         )
         self.checker._collect_validation_errors = lambda: None
         self.assertEqual(self.checker.run_checks(), 0)
+        self.assertEqual(self.checker.submission_failures, [])
+
+
+ML_PLAYER_URL = (
+    "https://github.com/marcomolinaleija/ml-player-releases/releases/download/"
+    "v6.8.0/ml-player-setup-6.8.0.exe"
+)
+
+
+def _komac_manifest(kind, body):
+    return (
+        f"# Created with komac v2.17.2\n"
+        f"# yaml-language-server: $schema=https://aka.ms/winget-manifest.{kind}.1.10.0.schema.json\n"
+        f"\n{body.strip()}\n"
+    )
+
+
+def _ml_player_stdout(architecture):
+    installer = _komac_manifest(
+        "installer",
+        f"""
+PackageIdentifier: MarcoML.ml-player
+PackageVersion: 6.8.0
+InstallerType: inno
+ProductCode: '{{8F0A2E0A-6C31-4B3E-9C1A-1A2B3C4D5E6F}}'
+Installers:
+- Architecture: {architecture}
+  InstallerUrl: {ML_PLAYER_URL}
+  InstallerSha256: {X64_SHA}
+ManifestType: installer
+ManifestVersion: 1.10.0
+""",
+    )
+    locale = _komac_manifest(
+        "defaultLocale",
+        """
+PackageIdentifier: MarcoML.ml-player
+PackageVersion: 6.8.0
+PackageLocale: en-US
+Publisher: Marco
+PackageName: ML Player
+License: MIT
+ShortDescription: Player
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0
+""",
+    )
+    version = _komac_manifest(
+        "version",
+        """
+PackageIdentifier: MarcoML.ml-player
+PackageVersion: 6.8.0
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.10.0
+""",
+    )
+    return f"Latest version of MarcoML.ml-player: 6.7.2\n{installer}\n{locale}\n{version}\n"
+
+
+class PreviousArchitectureSubmitTests(unittest.TestCase):
+    def setUp(self):
+        self.checker = VersionChecker(str(ROOT / "config" / "packages.yaml"))
+        self.package = {
+            "id": "ml-player",
+            "winget-id": "MarcoML.ml-player",
+        }
+        self.selected = [
+            {
+                "architecture": "x64",
+                "installer_type": "inno",
+                "url": ML_PLAYER_URL,
+            }
+        ]
+        previous = [
+            {
+                "architecture": "x64",
+                "installer_type": "inno",
+                "url": ML_PLAYER_URL.replace("6.8.0", "6.7.2"),
+            }
+        ]
+        self.checker._manifest_plans["ml-player"] = {
+            "previous": previous,
+            "selected": self.selected,
+            "dropped": [],
+            "rewrite": False,
+        }
+
+    def _run(self, stdout, write_file=False):
+        calls = []
+        submitted = {}
+
+        def fake_run(command, **kwargs):
+            calls.append(list(command))
+            if "--dry-run" in command:
+                if write_file:
+                    output = command[command.index("--output") + 1]
+                    Path(output, "MarcoML.ml-player.installer.yaml").write_text(
+                        stdout, encoding="utf-8"
+                    )
+                    printed = ""
+                else:
+                    printed = stdout
+                return subprocess.CompletedProcess(command, 0, stdout=printed, stderr="")
+            if len(command) > 1 and command[1] == "submit":
+                directory = Path(command[2])
+                installer = next(directory.rglob("*.installer.yaml"))
+                submitted["text"] = installer.read_text(encoding="utf-8")
+                submitted["names"] = sorted(path.name for path in directory.rglob("*.yaml"))
+                submitted["command"] = list(command)
+                return subprocess.CompletedProcess(
+                    command,
+                    0,
+                    stdout="Successfully created microsoft/winget-pkgs#505079\n",
+                    stderr="",
+                )
+            submitted["update_command"] = list(command)
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                stdout="Successfully created microsoft/winget-pkgs#505079\n",
+                stderr="",
+            )
+
+        with mock.patch.object(check_updates.shutil, "which", return_value="/usr/bin/komac"), mock.patch.object(
+            check_updates.subprocess, "run", side_effect=fake_run
+        ):
+            ok = self.checker._submit_update(self.package, "6.8.0", self.selected)
+        return ok, calls, submitted
+
+    def test_komac_x86_printout_is_submitted_as_previous_x64(self):
+        ok, calls, submitted = self._run(_ml_player_stdout("x86"))
+        self.assertTrue(ok)
+        self.assertEqual(self.checker.submission_failures, [])
+        self.assertIn(f"{ML_PLAYER_URL}|x64", calls[0])
+        self.assertIn("--dry-run", calls[0])
+        self.assertEqual(submitted["command"][1], "submit")
+        self.assertIn("--yes", submitted["command"])
+        self.assertNotIn("update_command", submitted)
+        parsed = parse_installer_manifest(submitted["text"])
+        self.assertEqual([item["architecture"] for item in parsed["installers"]], ["x64"])
+        self.assertEqual(parsed["installers"][0]["url"], ML_PLAYER_URL)
+        self.assertEqual(parsed["installers"][0]["sha256"], X64_SHA)
+        self.assertIn("ProductCode:", submitted["text"])
+        self.assertIn("manifest.defaultLocale.yaml", submitted["names"])
+        self.assertIn("manifest.version.yaml", submitted["names"])
+
+    def test_matching_architecture_still_uses_update_submit(self):
+        ok, calls, submitted = self._run(_ml_player_stdout("x64"))
+        self.assertTrue(ok)
+        self.assertNotIn("command", submitted)
+        update = submitted["update_command"]
+        self.assertEqual(update[1], "update")
+        self.assertIn("--submit", update)
+        self.assertIn(f"{ML_PLAYER_URL}|x64", update)
+        self.assertNotIn("submit", [update[1]])
+
+    def test_shared_url_is_not_relabeled(self):
+        shared = "https://example/qaac.zip"
+        self.selected = [
+            {"architecture": "x64", "installer_type": "zip", "url": shared},
+            {"architecture": "x86", "installer_type": "zip", "url": shared},
+        ]
+        self.checker._manifest_plans["ml-player"]["selected"] = self.selected
+        self.checker._manifest_plans["ml-player"]["previous"] = self.selected
+        self.checker._manifest_plans["ml-player"]["rewrite"] = False
+        stdout = _ml_player_stdout("x86").replace(ML_PLAYER_URL, shared)
+        ok, calls, submitted = self._run(stdout)
+        self.assertTrue(ok)
+        self.assertNotIn("command", submitted)
+        update = submitted["update_command"]
+        self.assertEqual(update[1], "update")
+        self.assertIn(shared, update)
+        self.assertNotIn(f"{shared}|x64", update)
+        self.assertNotIn(f"{shared}|x86", update)
+
+    def test_ambiguous_komac_architecture_is_not_guessed(self):
+        shared = "https://example/qaac.zip"
+        self.selected = [
+            {"architecture": "x64", "installer_type": "zip", "url": shared},
+            {"architecture": "x86", "installer_type": "zip", "url": shared},
+        ]
+        self.checker._manifest_plans["ml-player"]["selected"] = self.selected
+        self.checker._manifest_plans["ml-player"]["rewrite"] = False
+        stdout = _ml_player_stdout("arm64").replace(ML_PLAYER_URL, shared)
+        ok, calls, submitted = self._run(stdout)
+        self.assertTrue(ok)
+        self.assertEqual(submitted, {})
+        self.assertEqual(len(calls), 1)
+        self.assertIn("ambiguous architecture", self.checker.outcomes[-1]["reason"])
         self.assertEqual(self.checker.submission_failures, [])
 
 
